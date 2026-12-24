@@ -1,0 +1,52 @@
+# Rust / Cargo build outputs
+/target/
+src-tauri/target/
+**/*.rs.bk
+*.pdb
+
+# Node / Frontend dependencies and production bundles
+ui/node_modules/
+ui/dist/
+ui/.vite/
+npm-debug.log*
+yarn-debug.log*
+pnpm-debug.log*
+
+# Tauri generated schemas and native mobile project build artifacts
+src-tauri/gen/
+*.exe
+*.msi
+*.apk
+*.aab
+*.dmg
+*.AppImage
+*.deb
+
+# Secrets, signing keys, and environment files
+.env
+.env.*
+*.pem
+*.key
+*.p12
+*.jks
+*.keystore
+key.properties
+local.properties
+
+# LANDrop runtime transfer checkpoints, partial downloads, and local user state
+.landrop_resume/
+*.part
+*.landrop.part
+settings.json
+history.json
+
+# OS and editor artifacts
+.DS_Store
+Thumbs.db
+Desktop.ini
+.vscode/
+.idea/
+*.swp
+*.swo
+*.tmp
+*.log

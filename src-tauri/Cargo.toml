@@ -1,0 +1,27 @@
+[package]
+name = "landrop-app"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "LANDrop: Transfer file, folder, dan teks LAN-first terenkripsi TLS"
+
+[lib]
+name = "landrop_app_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+landrop-core = { path = "../crates/landrop-core" }
+tauri = { version = "2", features = [] }
+tauri-plugin-dialog = "2"
+tauri-plugin-opener = "2"
+tauri-plugin-clipboard-manager = "2"
+tokio = { version = "1.43", features = ["full"] }
+tokio-util = { version = "0.7", features = ["io"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+uuid = { version = "1.12", features = ["v4"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }

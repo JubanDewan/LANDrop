@@ -1,0 +1,20 @@
+[package]
+name = "landrop-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "landrop"
+path = "src/main.rs"
+
+[dependencies]
+landrop-core = { path = "../landrop-core" }
+tokio.workspace = true
+clap.workspace = true
+anyhow.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+uuid.workspace = true
+serde_json.workspace = true
+tokio-util.workspace = true
