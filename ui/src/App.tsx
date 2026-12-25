@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type {
   AppSettings,
   AppSnapshot,
@@ -6,7 +6,9 @@ import type {
   DiscoveredPeer,
   HistoryEntry,
   IncomingOfferEvent,
+  OutgoingPathInput,
   ReceivedTextEvent,
+  SelectedItemSummary,
   ThemeMode,
   TransferProgressEvent,
 } from "./types";
@@ -15,7 +17,11 @@ import {
   clearHistory,
   connectManualPeer,
   dismissTransfer,
+  exportReceivedFilesToAndroidDownloads,
   getAppSnapshot,
+  hasAndroidDirectDownloadAccess,
+  inspectSelectedPaths,
+  isAndroidNative,
   isTauriRuntime,
   openInFileManager,
   pickFilesDialog,
@@ -26,11 +32,15 @@ import {
   sendFilesToPeer,
   sendTextToPeer,
   subscribeEvents,
+  syncAndroidStorageDir,
+  syncAndroidSystemTheme,
+  updateHistorySavePath,
   updateSettings,
 } from "./api";
 import { HeaderBar, type AppView } from "./components/HeaderBar";
 import { buildDemoScene } from "./demoFixtures";
-import { PeerList } from "./components/PeerList";
+import { SendView } from "./components/SendView";
+import { ReceiveView } from "./components/ReceiveView";
 import { FallbackModal } from "./components/FallbackModal";
 import { HandshakeModal } from "./components/HandshakeModal";
 import { TransferTray } from "./components/TransferTray";
@@ -40,16 +50,24 @@ import {
 } from "./components/TextComposerModal";
 import { HistoryView } from "./components/HistoryView";
 import { SettingsView } from "./components/SettingsView";
-import { QrIcon, ShieldCheckIcon } from "./components/Icons";
 
 export function App() {
   const [snapshot, setSnapshot] = useState<AppSnapshot | null>(null);
   const [loading, setLoading] = useState(true);
+  const [inspectingFiles, setInspectingFiles] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [activeView, setActiveView] = useState<AppView>("send");
+  const [stagedItems, setStagedItems] = useState<SelectedItemSummary[]>([]);
   const [fallbackOpen, setFallbackOpen] = useState(false);
+  const [fallbackInitialTab, setFallbackInitialTab] = useState<"receive" | "send">("send");
   const [textTarget, setTextTarget] = useState<DiscoveredPeer | null>(null);
   const [receivedTexts, setReceivedTexts] = useState<ReceivedTextEvent[]>([]);
+  const [androidDirectAccess, setAndroidDirectAccess] = useState<boolean>(() =>
+    hasAndroidDirectDownloadAccess()
+  );
+
+  const exportedTransferIdsRef = useRef<Set<string>>(new Set());
 
   const themeMode = snapshot?.settings.theme_mode ?? "system";
 
@@ -60,7 +78,50 @@ export function App() {
     } else {
       root.setAttribute("data-theme", themeMode);
     }
+    syncAndroidSystemTheme(themeMode);
   }, [themeMode]);
+
+  useEffect(() => {
+    if (!isAndroidNative()) return;
+
+    const onAndroidStorage = (event: Event) => {
+      const detail = (event as CustomEvent<{ direct?: boolean }>).detail;
+      if (typeof detail?.direct === "boolean") {
+        setAndroidDirectAccess(detail.direct);
+      } else {
+        setAndroidDirectAccess(hasAndroidDirectDownloadAccess());
+      }
+      void syncAndroidStorageDir()
+        .then((snap) => setSnapshot(snap))
+        .catch(() => {});
+    };
+
+    const onAndroidExportDone = (event: Event) => {
+      const detail = (
+        event as CustomEvent<{
+          transferId?: string;
+          publicDir?: string;
+          error?: string;
+        }>
+      ).detail;
+      if (!detail) return;
+      if (detail.error) {
+        setError(detail.error);
+        return;
+      }
+      if (detail.transferId && detail.publicDir) {
+        void updateHistorySavePath(detail.transferId, detail.publicDir).catch(() => {});
+        setStatusMessage(`File diterima tersimpan di ${detail.publicDir}`);
+      }
+    };
+
+    window.addEventListener("landrop-android-storage", onAndroidStorage);
+    window.addEventListener("landrop-export-done", onAndroidExportDone);
+    return () => {
+      window.removeEventListener("landrop-android-storage", onAndroidStorage);
+      window.removeEventListener("landrop-export-done", onAndroidExportDone);
+    };
+  }, []);
 
   const loadInitial = useCallback(async () => {
     setLoading(true);
@@ -71,12 +132,16 @@ export function App() {
         const scene = buildDemoScene(params.get("scene") || "peers-light");
         setSnapshot(scene.snapshot);
         setReceivedTexts(scene.receivedTexts);
+        setStagedItems(scene.stagedItems);
         setActiveView(scene.activeView);
         setFallbackOpen(scene.fallbackOpen);
         return;
       }
       const snap = await getAppSnapshot();
       setSnapshot(snap);
+      if (isAndroidNative()) {
+        setAndroidDirectAccess(hasAndroidDirectDownloadAccess());
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -110,14 +175,33 @@ export function App() {
               }
             : prev
         ),
-      onTransferProgress: (evt) =>
+      onTransferProgress: (evt) => {
         setSnapshot((prev) => {
           if (!prev) return prev;
           const rest = prev.active_transfers.filter(
             (t) => t.transfer_id !== evt.transfer_id
           );
           return { ...prev, active_transfers: [evt, ...rest] };
-        }),
+        });
+
+        if (
+          isAndroidNative() &&
+          evt.direction === "receive" &&
+          evt.phase === "completed" &&
+          !exportedTransferIdsRef.current.has(evt.transfer_id)
+        ) {
+          exportedTransferIdsRef.current.add(evt.transfer_id);
+          const toExport = evt.files
+            .filter((f) => !f.skipped && Boolean(f.saved_path))
+            .map((f) => ({
+              savedPath: f.saved_path as string,
+              relativePath: f.relative_path,
+            }));
+          if (toExport.length > 0) {
+            exportReceivedFilesToAndroidDownloads(evt.transfer_id, toExport);
+          }
+        }
+      },
       onTextReceived: (evt) =>
         setReceivedTexts((prev) => [evt, ...prev.filter((t) => t.id !== evt.id)]),
       onHistoryUpdated: (history: HistoryEntry[]) =>
@@ -136,6 +220,9 @@ export function App() {
     try {
       const snap = await refreshNetworkAndPeers();
       setSnapshot(snap);
+      if (isAndroidNative()) {
+        setAndroidDirectAccess(hasAndroidDirectDownloadAccess());
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -157,32 +244,104 @@ export function App() {
     setSnapshot(updated);
   };
 
-  const handleSendFiles = async (peer: DiscoveredPeer) => {
+  const stageInputs = async (inputs: OutgoingPathInput[]) => {
+    if (inputs.length === 0) return;
+    setInspectingFiles(true);
     setError(null);
+    setStatusMessage(null);
     try {
-      const paths = await pickFilesDialog();
-      if (paths.length === 0) return;
-      await sendFilesToPeer(peer.device_id, paths);
+      const summaries = await inspectSelectedPaths(inputs);
+      setStagedItems((prev) => {
+        const existingPaths = new Set(prev.map((item) => item.path));
+        const additions = summaries.filter((item) => !existingPaths.has(item.path));
+        return [...prev, ...additions];
+      });
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setInspectingFiles(false);
+    }
+  };
+
+  const handlePickFilesToQueue = async () => {
+    setError(null);
+    setStatusMessage(null);
+    try {
+      const inputs = await pickFilesDialog();
+      await stageInputs(inputs);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     }
   };
 
-  const handleSendFolder = async (peer: DiscoveredPeer) => {
+  const handlePickFolderToQueue = async () => {
     setError(null);
+    setStatusMessage(null);
     try {
-      const paths = await pickFolderDialog();
-      if (paths.length === 0) return;
-      await sendFilesToPeer(peer.device_id, paths);
+      const inputs = await pickFolderDialog();
+      await stageInputs(inputs);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     }
   };
 
-  const handleDroppedPaths = async (peer: DiscoveredPeer, paths: string[]) => {
+  const handleDropFilesToQueue = async (paths: string[]) => {
+    await stageInputs(paths.map((p) => ({ path: p })));
+  };
+
+  const handleSendStagedToPeer = async (peer: DiscoveredPeer) => {
+    if (stagedItems.length === 0) return;
     setError(null);
+    setStatusMessage(null);
     try {
-      await sendFilesToPeer(peer.device_id, paths);
+      const inputs: OutgoingPathInput[] = stagedItems.map((item) => ({
+        path: item.path,
+        display_name: item.name,
+        size_hint: item.size,
+      }));
+      await sendFilesToPeer(peer.device_id, inputs);
+      setStagedItems([]);
+      setStatusMessage(`Mengirim ${inputs.length} item ke ${peer.alias}...`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleQuickSendFiles = async (peer: DiscoveredPeer) => {
+    setError(null);
+    setStatusMessage(null);
+    try {
+      const inputs = await pickFilesDialog();
+      if (inputs.length === 0) return;
+      await sendFilesToPeer(peer.device_id, inputs);
+      setStatusMessage(`Mengirim ${inputs.length} file ke ${peer.alias}...`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleQuickSendFolder = async (peer: DiscoveredPeer) => {
+    setError(null);
+    setStatusMessage(null);
+    try {
+      const inputs = await pickFolderDialog();
+      if (inputs.length === 0) return;
+      await sendFilesToPeer(peer.device_id, inputs);
+      setStatusMessage(`Mengirim folder ke ${peer.alias}...`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleDroppedPathsToPeer = async (peer: DiscoveredPeer, paths: string[]) => {
+    setError(null);
+    setStatusMessage(null);
+    try {
+      await sendFilesToPeer(
+        peer.device_id,
+        paths.map((p) => ({ path: p }))
+      );
+      setStatusMessage(`Mengirim ${paths.length} item ke ${peer.alias}...`);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     }
@@ -385,6 +544,28 @@ export function App() {
     ]);
   };
 
+  const triggerPreviewStagedQueue = () => {
+    setActiveView("send");
+    setStagedItems([
+      {
+        id: "preview-stage-1",
+        path: "C:/Contoh/Presentasi-Produk.pdf",
+        name: "Presentasi-Produk.pdf",
+        size: 18_400_000,
+        is_dir: false,
+        file_count: 1,
+      },
+      {
+        id: "preview-stage-2",
+        path: "C:/Contoh/Foto-Acara",
+        name: "Foto-Acara",
+        size: 142_600_000,
+        is_dir: true,
+        file_count: 12,
+      },
+    ]);
+  };
+
   const currentOffer = useMemo(
     () => snapshot?.pending_offers[0] ?? null,
     [snapshot?.pending_offers]
@@ -422,6 +603,7 @@ export function App() {
         activeView={activeView}
         onSelectView={setActiveView}
         historyCount={snapshot.history.length}
+        stagedCount={stagedItems.length}
       />
 
       {isBrowserPreview && (
@@ -432,6 +614,13 @@ export function App() {
               LAN dimatikan.
             </span>
             <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+              <button
+                type="button"
+                className="btn btn-compact"
+                onClick={triggerPreviewStagedQueue}
+              >
+                Uji Antrean Kirim
+              </button>
               <button
                 type="button"
                 className="btn btn-compact"
@@ -469,89 +658,62 @@ export function App() {
         id="main-content"
         className={`app-main ${snapshot.active_transfers.length > 0 ? "has-tray" : ""}`}
       >
-        {receivedTexts.map((txt) => (
-          <ReceivedTextCard
-            key={txt.id}
-            item={txt}
-            onDismiss={(id) =>
-              setReceivedTexts((prev) => prev.filter((item) => item.id !== id))
-            }
-          />
-        ))}
+        {activeView !== "receive" &&
+          receivedTexts.map((txt) => (
+            <ReceivedTextCard
+              key={txt.id}
+              item={txt}
+              onDismiss={(id) =>
+                setReceivedTexts((prev) => prev.filter((item) => item.id !== id))
+              }
+            />
+          ))}
 
         {activeView === "send" && (
-          <div className="workspace-grid">
-            <PeerList
-              peers={snapshot.peers}
-              network={snapshot.network}
-              loading={loading}
-              errorMessage={error}
-              onRefresh={() => void handleRefresh()}
-              onSendFiles={(peer) => void handleSendFiles(peer)}
-              onSendFolder={(peer) => void handleSendFolder(peer)}
-              onSendText={(peer) => setTextTarget(peer)}
-              onOpenFallback={() => setFallbackOpen(true)}
-              onDroppedPaths={(peer, paths) => void handleDroppedPaths(peer, paths)}
-            />
+          <SendView
+            peers={snapshot.peers}
+            network={snapshot.network}
+            loading={loading}
+            inspectingFiles={inspectingFiles}
+            stagedItems={stagedItems}
+            errorMessage={error}
+            statusMessage={statusMessage}
+            onPickFilesToQueue={() => void handlePickFilesToQueue()}
+            onPickFolderToQueue={() => void handlePickFolderToQueue()}
+            onRemoveStagedItem={(id) =>
+              setStagedItems((prev) => prev.filter((item) => item.id !== id))
+            }
+            onClearStagedItems={() => setStagedItems([])}
+            onDropFilesToQueue={(paths) => void handleDropFilesToQueue(paths)}
+            onRefresh={() => void handleRefresh()}
+            onSendStagedToPeer={(peer) => void handleSendStagedToPeer(peer)}
+            onQuickSendFiles={(peer) => void handleQuickSendFiles(peer)}
+            onQuickSendFolder={(peer) => void handleQuickSendFolder(peer)}
+            onSendText={(peer) => setTextTarget(peer)}
+            onOpenManualConnect={() => {
+              setFallbackInitialTab("send");
+              setFallbackOpen(true);
+            }}
+            onDroppedPathsToPeer={(peer, paths) => void handleDroppedPathsToPeer(peer, paths)}
+          />
+        )}
 
-            <aside aria-label="Identitas dan akses cepat perangkat ini">
-              <div className="card">
-                <div
-                  style={{
-                    display: "flex",
-                    alignItems: "center",
-                    justifyContent: "space-between",
-                    gap: 8,
-                    marginBottom: 10,
-                  }}
-                >
-                  <h2 className="section-title" style={{ fontSize: "0.95rem" }}>
-                    Akses Perangkat Ini
-                  </h2>
-                  <span className="badge-inline verified">
-                    <ShieldCheckIcon size={12} />
-                    TLS 1.3
-                  </span>
-                </div>
-
-                <div className="card-subtle" style={{ marginBottom: 12 }}>
-                  <div className="field-hint">Kode Ruang</div>
-                  <div className="sas-code" style={{ marginTop: 2 }}>
-                    {snapshot.self_info.room_code}
-                  </div>
-                  <div
-                    className="mono-tabular"
-                    style={{ fontSize: "0.84rem", color: "var(--text-muted)", marginTop: 4 }}
-                  >
-                    {snapshot.self_info.ip}:{snapshot.self_info.port}
-                  </div>
-                </div>
-
-                <p
-                  style={{
-                    margin: "0 0 12px",
-                    fontSize: "0.86rem",
-                    color: "var(--text-muted)",
-                  }}
-                >
-                  File ditransfer langsung lewat jaringan lokal secara chunked streaming (
-                  <span className="mono-tabular">{snapshot.settings.chunk_size_kb} KB</span> ·{" "}
-                  <span className="mono-tabular">{snapshot.settings.parallel_streams} jalur</span>)
-                  dan diverifikasi SHA-256 tanpa internet.
-                </p>
-
-                <button
-                  type="button"
-                  className="btn"
-                  style={{ width: "100%" }}
-                  onClick={() => setFallbackOpen(true)}
-                >
-                  <QrIcon size={16} />
-                  Tampilkan QR / Hubungkan Manual
-                </button>
-              </div>
-            </aside>
-          </div>
+        {activeView === "receive" && (
+          <ReceiveView
+            selfInfo={snapshot.self_info}
+            network={snapshot.network}
+            settings={snapshot.settings}
+            qrSvg={snapshot.qr_svg}
+            qrPayload={snapshot.qr_payload}
+            receivedTexts={receivedTexts}
+            androidDirectAccess={androidDirectAccess}
+            loading={loading}
+            onRefresh={() => void handleRefresh()}
+            onDismissText={(id) =>
+              setReceivedTexts((prev) => prev.filter((item) => item.id !== id))
+            }
+            onOpenSettings={() => setActiveView("settings")}
+          />
         )}
 
         {activeView === "history" && (
@@ -565,6 +727,7 @@ export function App() {
           <SettingsView
             settings={snapshot.settings}
             selfInfo={snapshot.self_info}
+            androidDirectAccess={androidDirectAccess}
             onSaveSettings={handleSaveSettings}
             onChangeTheme={handleChangeTheme}
           />
@@ -581,6 +744,7 @@ export function App() {
 
       <FallbackModal
         open={fallbackOpen}
+        initialTab={fallbackInitialTab}
         selfInfo={snapshot.self_info}
         qrSvg={snapshot.qr_svg}
         qrPayload={snapshot.qr_payload}

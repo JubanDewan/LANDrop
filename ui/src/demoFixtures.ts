@@ -2,13 +2,15 @@ import type {
   AppSnapshot,
   IncomingOfferEvent,
   ReceivedTextEvent,
+  SelectedItemSummary,
   TransferProgressEvent,
 } from "./types";
 
 export interface DemoSceneState {
   snapshot: AppSnapshot;
   receivedTexts: ReceivedTextEvent[];
-  activeView: "send" | "history" | "settings";
+  stagedItems: SelectedItemSummary[];
+  activeView: "send" | "receive" | "history" | "settings";
   fallbackOpen: boolean;
   expandTray: boolean;
   expandOfferFiles: boolean;
@@ -30,17 +32,34 @@ export function buildDemoScene(sceneName: string): DemoSceneState {
     sceneName === "mobile-handshake-dark" ||
     sceneName === "verifying-dark";
 
-  const selfInfo = {
-    device_id: "demo-win-local",
-    alias: "Laptop-Kerja",
-    os: "windows" as const,
-    ip: "192.168.1.12",
-    port: 53317,
-    fingerprint:
-      "8c4f1a9e7b20d53c61e48a91b0f27c3d4e89a21f6c7b309e41d2587f6a10c3e9",
-    room_code: "010KP3",
-    protocol_version: "1.0",
-  };
+  const isMobileScene =
+    sceneName === "mobile-light" ||
+    sceneName === "mobile-receive-light" ||
+    sceneName === "mobile-handshake-dark";
+
+  const selfInfo = isMobileScene
+    ? {
+        device_id: "demo-android-local",
+        alias: "Pixel-8",
+        os: "android" as const,
+        ip: "192.168.1.24",
+        port: 53317,
+        fingerprint:
+          "a1b2c3d4e5f60718293a4b5c6d7e8f9011223344556677889900aabbccddeeff",
+        room_code: "010RV7",
+        protocol_version: "1.0",
+      }
+    : {
+        device_id: "demo-win-local",
+        alias: "Laptop-Kerja",
+        os: "windows" as const,
+        ip: "192.168.1.12",
+        port: 53317,
+        fingerprint:
+          "8c4f1a9e7b20d53c61e48a91b0f27c3d4e89a21f6c7b309e41d2587f6a10c3e9",
+        room_code: "010KP3",
+        protocol_version: "1.0",
+      };
 
   const peers = [
     {
@@ -101,7 +120,7 @@ export function buildDemoScene(sceneName: string): DemoSceneState {
       timestamp_ms: now - 18 * 60 * 1000,
       status: "completed" as const,
       sha256_verified: true,
-      save_path: "C:\\Users\\User\\Downloads\\LANDrop\\Dokumentasi-Produk-2026",
+      save_path: "C:\\Users\\User\\Downloads\\LAN-Drop\\Dokumentasi-Produk-2026",
       text_content: null,
     },
     {
@@ -213,7 +232,7 @@ export function buildDemoScene(sceneName: string): DemoSceneState {
     speed_bytes_per_sec: 58_720_256,
     eta_seconds: 0,
     resumable: false,
-    save_dir: "C:\\Users\\User\\Downloads\\LANDrop\\Arsip-Render-Final",
+    save_dir: "C:\\Users\\User\\Downloads\\LAN-Drop\\Arsip-Render-Final",
     files: [
       {
         file_id: "f1",
@@ -336,10 +355,30 @@ export function buildDemoScene(sceneName: string): DemoSceneState {
     timestamp_ms: now - 2 * 60 * 1000,
   };
 
+  const sampleStaged: SelectedItemSummary[] = [
+    {
+      id: "demo-stage-1",
+      path: "D:\\Dokumen\\Presentasi-Produk-2026.pdf",
+      name: "Presentasi-Produk-2026.pdf",
+      size: 24_800_000,
+      is_dir: false,
+      file_count: 1,
+    },
+    {
+      id: "demo-stage-2",
+      path: "D:\\Media\\Footage-4K-Acara",
+      name: "Footage-4K-Acara",
+      size: 6_893_000_000,
+      is_dir: true,
+      file_count: 4,
+    },
+  ];
+
   let activeTransfers: TransferProgressEvent[] = [];
   let pendingOffers: IncomingOfferEvent[] = [];
   let receivedTexts: ReceivedTextEvent[] = [];
-  let activeView: "send" | "history" | "settings" = "send";
+  let stagedItems: SelectedItemSummary[] = [];
+  let activeView: "send" | "receive" | "history" | "settings" = "send";
   let fallbackOpen = false;
   let expandTray = false;
   let expandOfferFiles = false;
@@ -347,10 +386,19 @@ export function buildDemoScene(sceneName: string): DemoSceneState {
   switch (sceneName) {
     case "peers-light":
       activeTransfers = [activeStreamingTx];
+      stagedItems = sampleStaged;
+      break;
+    case "receive-light":
+      activeView = "receive";
+      receivedTexts = [sampleText];
+      break;
+    case "mobile-receive-light":
+      activeView = "receive";
       receivedTexts = [sampleText];
       break;
     case "peers-dark":
       activeTransfers = [completedVerifiedTx];
+      stagedItems = [sampleStaged[0]];
       break;
     case "handshake":
       pendingOffers = [makeOffer(false)];
@@ -371,6 +419,7 @@ export function buildDemoScene(sceneName: string): DemoSceneState {
       break;
     case "mobile-light":
       activeTransfers = [activeStreamingTx];
+      stagedItems = [sampleStaged[0]];
       break;
     case "mobile-handshake-dark":
       pendingOffers = [makeOffer(true)];
@@ -402,16 +451,18 @@ export function buildDemoScene(sceneName: string): DemoSceneState {
       self_info: selfInfo,
       network: {
         online: true,
-        local_ip: "192.168.1.12",
+        local_ip: selfInfo.ip,
         network_name: "Kost-5G",
-        ip_short: ".1.12",
+        ip_short: isMobileScene ? ".1.24" : ".1.12",
       },
       peers,
       history,
       settings: {
         alias: selfInfo.alias,
         theme_mode: isDark ? "dark" : "light",
-        save_dir: "C:\\Users\\User\\Downloads\\LANDrop",
+        save_dir: isMobileScene
+          ? "/storage/emulated/0/Download/LAN-Drop"
+          : "C:\\Users\\User\\Downloads\\LAN-Drop",
         default_conflict_policy: "keep_both",
         chunk_size_kb: 256,
         parallel_streams: 4,
@@ -431,6 +482,7 @@ export function buildDemoScene(sceneName: string): DemoSceneState {
       }),
     },
     receivedTexts,
+    stagedItems,
     activeView,
     fallbackOpen,
     expandTray,

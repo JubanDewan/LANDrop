@@ -23,7 +23,7 @@
 </p>
 
 1. **Discovery Engine (`crates/landrop-core/src/discovery.rs`, `identity.rs`)**
-   - Dual real-time local discovery using **mDNS (`_dropapp._tcp.local.`)** and **UDP Multicast/Broadcast (`224.0.0.167:53318`)** with 2.5s heartbeats, `Goodbye` packets on exit, and 12s peer expiry.
+   - Dual real-time local discovery using **mDNS (`_dropapp._tcp.local.`)** and **UDP Multicast/Broadcast (`224.0.0.167:53318` + directed subnet broadcast)** with 2.5s heartbeats, active manual refresh announce, `Goodbye` packets on exit, and 12s peer expiry.
    - Live self-identity status pill (device alias, Wi-Fi SSID / offline indicator, last two IPv4 octets) and Android `WifiManager.MulticastLock` support.
    - **AP Isolation Bypass**: Direct connection via offline **QR Code SVG**, **6-character Crockford room code** (reconstructs local `IP:Port` on the same `/16` subnet without an internet server), `IP:Port`, or `landrop://` URI.
 2. **Security & Handshake (`crates/landrop-core/src/security.rs`, `server.rs`)**
@@ -37,36 +37,37 @@
      - Folders with many small files upload concurrently through a shared semaphore file queue (`Parallel File Queue`).
    - **On-the-fly Folder Streaming**: Transfers nested directories and empty folders with per-chunk deflate compression (automatically skipping already-compressed formats like `.mp4`, `.jpg`, `.zip`) without creating temporary `.zip` archives on disk.
    - **Range-Based Resume & SHA-256 Verification**: Saves exact completed byte ranges in `.landrop_resume/<transfer_id>/checkpoint.json`. On Wi-Fi drops, switches to a warm Amber *Resume-First* state, retries automatically, and resumes only missing byte gaps (even if the user changes the parallel stream count) before verifying the full-file SHA-256 digest.
-4. **AirDrop+ Features, Swiss Utility UI & CLI (`src-tauri/`, `ui/`, `crates/landrop-cli/`)**
-   - Instant clipboard/text transfer with 1-click **Paste from Clipboard**, 1-click **Copy**, and automatic **Open Link** button for URLs.
-   - Drag-and-drop files onto peer cards, filename collision policies (**Keep Both** auto-numbering default, **Overwrite**, **Skip**), and local transfer history grouped by **Today**, **Yesterday**, and **Older**.
-   - High-contrast **Classic Paper (Light)** and **Deep Obsidian OLED (Dark)** themes controlled from Settings (`System / Light / Dark`), `tabular-nums` monospace live telemetry (`MB/s`, ETA, bytes, PIN, SHA-256), and responsive Desktop + Android layouts.
+4. **Dedicated Pengirim / Penerima UI, Android Storage Bridge & CLI (`src-tauri/`, `ui/`, `crates/landrop-cli/`)**
+   - **4-tab navigation** (`Pengirim`, `Penerima`, `Riwayat`, `Pengaturan`) on both desktop top navigation and mobile bottom navigation.
+   - **Pengirim (Sender)**: Stage one or multiple files/folders with visible names, sizes, and total queue summary, then send in one click to any active peer (supports Android SAF `content://` URI streaming via `tauri-plugin-fs` and direct desktop drag-and-drop).
+   - **Penerima (Receiver)**: Live TLS readiness card, automatic saving to **`Downloads/LAN-Drop`** (auto-created on both Windows and Android via `MediaStore.Downloads` or direct storage access), embedded offline QR Code, 6-character Room Code, `IP:Port`, and incoming clipboard text cards.
+   - High-contrast **Classic Paper (Light)** and **Deep Obsidian OLED (Dark)** themes controlled from Settings (`Sistem / Terang / Gelap`), `tabular-nums` monospace live telemetry (`MB/s`, ETA, bytes, PIN, SHA-256), and native Android edge-to-edge system bar inset handling.
 
 ### Interface Showcase
 
-| Desktop Light (Classic Paper) | Desktop Dark (Deep Obsidian OLED) |
+| Desktop Pengirim (Classic Paper Light) | Desktop Pengirim (Deep Obsidian Dark) |
 | :---: | :---: |
-| ![Desktop Light](documentation/01-desktop-peers-light.png) | ![Desktop Dark](documentation/02-desktop-peers-dark.png) |
+| ![Desktop Pengirim Light](documentation/01-desktop-peers-light.png) | ![Desktop Pengirim Dark](documentation/02-desktop-peers-dark.png) |
 
-| TLS Handshake & Conflict Dialog | 80% Disconnect Resume-First (Amber) |
+| Desktop Penerima (QR, Room Code & `Downloads/LAN-Drop`) | TLS Handshake & Conflict Dialog |
 | :---: | :---: |
-| ![TLS Handshake Modal](documentation/03-handshake-tls-modal.png) | ![Resume Disconnected 80%](documentation/04-resume-disconnected-amber.png) |
+| ![Desktop Penerima Light](documentation/13-desktop-receive-light.png) | ![TLS Handshake Modal](documentation/03-handshake-tls-modal.png) |
 
-| AP Isolation QR Code (Receive) | AP Isolation Direct Connect (Send) |
+| 80% Disconnect Resume-First (Amber) | SHA-256 Verification State |
+| :---: | :---: |
+| ![Resume Disconnected 80%](documentation/04-resume-disconnected-amber.png) | ![Verifying SHA-256](documentation/12-desktop-verifying-sha256.png) |
+
+| AP Isolation QR Code (Receive Tab) | AP Isolation Direct Connect (Send Tab) |
 | :---: | :---: |
 | ![AP Isolation QR Modal](documentation/05-ap-isolation-qr-modal.png) | ![AP Isolation Connect Tab](documentation/11-ap-isolation-connect-tab.png) |
 
-| Instant Text & Clipboard Composer | SHA-256 Verification State |
+| Instant Text & Clipboard Composer | Grouped Transfer History |
 | :---: | :---: |
-| ![Text Composer Modal](documentation/10-text-composer-modal.png) | ![Verifying SHA-256](documentation/12-desktop-verifying-sha256.png) |
+| ![Text Composer Modal](documentation/10-text-composer-modal.png) | ![Transfer History](documentation/06-history-grouped-light.png) |
 
-| Grouped Transfer History | Settings, Theme & Multi-Stream (`1x` - `16x`) |
+| Settings, Theme & Multi-Stream (`1x` - `16x`) | Mobile Android (Pengirim / Penerima / Low-Disk) |
 | :---: | :---: |
-| ![Transfer History](documentation/06-history-grouped-light.png) | ![Settings and Theme](documentation/07-settings-theme-light.png) |
-
-| Mobile Android (Classic Paper) | Android Low-Disk Bottom Sheet (OLED Dark) |
-| :---: | :---: |
-| <img src="documentation/08-mobile-android-light.png" alt="Android Mobile Light" width="280" /> | <img src="documentation/09-mobile-handshake-dark.png" alt="Android Handshake Dark" width="280" /> |
+| ![Settings and Theme](documentation/07-settings-theme-light.png) | <img src="documentation/08-mobile-android-light.png" alt="Android Pengirim" width="170" /> <img src="documentation/14-mobile-receive-light.png" alt="Android Penerima" width="170" /> <img src="documentation/09-mobile-handshake-dark.png" alt="Android Handshake Dark" width="170" /> |
 
 ### Project Structure
 
@@ -77,7 +78,7 @@ LANDrop/
 │   └── landrop-cli/       # Standalone terminal CLI (`landrop`)
 ├── src-tauri/             # Tauri v2 backend (Windows desktop & Android mobile library entry)
 ├── ui/                    # React + TypeScript + Vite Swiss Utility frontend
-├── documentation/         # High-DPI showcase visuals and UI gallery
+├── documentation/         # High-DPI showcase visuals and UI gallery (16 PNGs)
 ├── DESIGN.md              # Color tokens, typography, and design decisions
 └── Cargo.toml             # Rust workspace manifest and release profile
 ```
@@ -118,8 +119,8 @@ Set-Location ..
 ```
 
 > **MinGW (`x86_64-pc-windows-gnu`) build notes:**
-> - When compiling for Windows GNU, set `crate-type = ["rlib"]` in `src-tauri/Cargo.toml` during desktop builds to avoid the Windows PE DLL 65,535 export ordinal limit, then keep `["staticlib", "cdylib", "rlib"]` when building Android.
-> - If distributing the standalone portable `landrop-app.exe` outside the NSIS installer, keep `target/release/WebView2Loader.dll` in the same folder next to the `.exe` (the NSIS installer bundles it automatically).
+> - When compiling for Windows GNU, set `crate-type = ["rlib"]` in `src-tauri/Cargo.toml` during desktop builds to avoid the Windows PE DLL 65,535 export ordinal limit, then restore `["staticlib", "cdylib", "rlib"]` when building Android.
+> - If distributing the standalone portable `LANDrop.exe` outside the NSIS installer, keep `target/release/WebView2Loader.dll` in the same folder next to the `.exe` (the NSIS installer bundles it automatically).
 > - Allow local network access in Windows Defender Firewall on first launch so LAN devices can reach mDNS/UDP and TLS port `53317`.
 
 #### 3. Android App (`.apk`)
@@ -134,7 +135,7 @@ Prerequisites: Android SDK + NDK, JDK 21, and Rust Android target (`rustup targe
 .\ui\node_modules\.bin\tauri.cmd android build --apk --target aarch64 --ci
 ```
 
-Before installing on a real Android device, enable Wi-Fi multicast permissions (`ACCESS_NETWORK_STATE`, `ACCESS_WIFI_STATE`, `CHANGE_WIFI_MULTICAST_STATE`) plus `WifiManager.MulticastLock` in `MainActivity.kt`, then zipalign and sign the unsigned release APK using Android SDK `zipalign` and `apksigner`.
+After building the unsigned release APK, zipalign (`zipalign -f -p 4`) and sign it using Android SDK `apksigner` before installing on Android devices.
 
 #### 4. Automated Test Suite (18 Tests)
 
@@ -164,7 +165,7 @@ Covers 7 unit tests and 11 integration hardening tests (`crates/landrop-core/tes
 ### Fitur Lengkap & Empat Modul Inti
 
 1. **Discovery Engine (`crates/landrop-core/src/discovery.rs`, `identity.rs`)**
-   - Penemuan perangkat real-time ganda memakai **mDNS (`_dropapp._tcp.local.`)** dan **UDP Multicast/Broadcast (`224.0.0.167:53318`)** lengkap dengan *heartbeat* 2,5 detik, sinyal `Goodbye` saat keluar, dan `WifiManager.MulticastLock` untuk Android.
+   - Penemuan perangkat real-time ganda memakai **mDNS (`_dropapp._tcp.local.`)** dan **UDP Multicast/Broadcast (`224.0.0.167:53318` + broadcast subnet terarah)** lengkap dengan *heartbeat* 2,5 detik, tombol segarkan aktif, sinyal `Goodbye` saat keluar, dan `WifiManager.MulticastLock` untuk Android.
    - Pil status identitas langsung (nama perangkat, nama Wi-Fi / offline, 2 segmen akhir IP seperti `.1.18`) serta ikon OS.
    - **Bypass AP Isolation**: Sambung langsung memakai **QR Code SVG offline**, **Kode Ruang 6 karakter** (merekonstruksi `IP:Port` lokal pada subnet `/16` yang sama tanpa server internet), alamat `IP:Port`, atau tautan `landrop://`.
 2. **Security & Handshake (`crates/landrop-core/src/security.rs`, `server.rs`)**
@@ -178,12 +179,13 @@ Covers 7 unit tests and 11 integration hardening tests (`crates/landrop-core/tes
      - Folder berisi banyak file kecil dikirim bersamaan lewat antrean paralel (*Parallel File Queue*).
    - **Folder On-the-Fly Tanpa `.zip` Sementara**: Mengirim struktur subfolder bersarang beserta folder kosong dengan kompresi deflate *on-the-fly* per chunk (melewati format terkompresi seperti `.mp4`, `.jpg`, `.zip`).
    - **Resume Berbasis Rentang Byte & Verifikasi SHA-256**: Menyimpan rentang byte selesai di `.landrop_resume`. Saat Wi-Fi putus, panel beralih ke state Amber *Resume-First* dengan tombol **Lanjutkan** yang hanya mengirim celah byte yang hilang (tetap cocok meski jumlah jalur diubah), lalu memverifikasi checksum SHA-256 penuh sebelum disimpan.
-4. **AirDrop+, Antarmuka Swiss Utility & CLI (`src-tauri/`, `ui/`, `crates/landrop-cli/`)**
-   - Kirim teks/clipboard instan dengan tombol **Tempel dari Clipboard**, **Salin** 1-klik, dan **Buka Tautan** otomatis untuk URL.
-   - Drag-and-drop file ke kartu perangkat, resolusi bentrok nama file (**Simpan Keduanya** default aman, **Timpa**, **Lewati**), dan riwayat terkelompok (**Hari Ini**, **Kemarin**, **Lebih Lama**).
-   - Tema **Classic Paper (Mode Terang)** dan **Deep Obsidian OLED (Mode Gelap)** yang diatur langsung dari halaman **Pengaturan** (`Ikuti Sistem`, `Mode Terang`, `Mode Gelap`), angka telemetri `tabular-nums`, dan antarmuka responsif Windows & Android.
+4. **Mode Pengirim & Penerima, Folder `Downloads/LAN-Drop` & CLI (`src-tauri/`, `ui/`, `crates/landrop-cli/`)**
+   - **Navigasi 4 tab jelas** (`Pengirim`, `Penerima`, `Riwayat`, `Pengaturan`) di navbar atas desktop maupun bilah bawah Android.
+   - **Tab Pengirim**: Antrean muatan file/folder dengan pratinjau nama & ukuran asli, dukungan penuh streaming URI `content://` Android lewat `tauri-plugin-fs`, serta tombol kirim cepat ke perangkat aktif.
+   - **Tab Penerima**: Status perangkat penerima TLS 1.3, QR Code & Kode Ruang langsung, kartu teks/clipboard masuk, serta penyimpanan otomatis ke folder **`Downloads/LAN-Drop`** (otomatis dibuat di Windows dan Android via `MediaStore.Downloads` atau akses penyimpanan langsung).
+   - Tema **Classic Paper (Terang)** dan **Deep Obsidian OLED (Gelap)** dari **Pengaturan** (`Sistem`, `Terang`, `Gelap`), angka telemetri `tabular-nums`, dan proteksi *window insets* Android agar header tidak tertabrak status bar sistem.
 
-Lihat galeri dokumentasi visual lengkap beserta penjelasan seluruh 14 gambar di [documentation/README.md](documentation/README.md).
+Lihat galeri dokumentasi visual lengkap beserta penjelasan seluruh 16 gambar di [documentation/README.md](documentation/README.md).
 
 ### Cara Menjalankan & Build
 
@@ -207,15 +209,15 @@ cargo run --bin landrop -- send 127.0.0.1:53317 .\contoh.bin --streams 8
 ```
 
 > **Catatan Build & Pemasangan**:
-> - Pada Windows toolchain MinGW (`x86_64-pc-windows-gnu`), gunakan `crate-type = ["rlib"]` di `src-tauri/Cargo.toml` saat build desktop agar tidak terbentur batas 65.535 simbol ekspor PE DLL, lalu gunakan `["staticlib", "cdylib", "rlib"]` saat build Android.
-> - Untuk menjalankan binary portabel `landrop-app.exe` di luar installer NSIS, pastikan `WebView2Loader.dll` selalu berada di folder yang sama dengan file `.exe`.
+> - Pada Windows toolchain MinGW (`x86_64-pc-windows-gnu`), gunakan `crate-type = ["rlib"]` di `src-tauri/Cargo.toml` saat build desktop agar tidak terbentur batas 65.535 simbol ekspor PE DLL, lalu kembalikan ke `["staticlib", "cdylib", "rlib"]` saat build Android.
+> - Untuk menjalankan versi portabel `LANDrop.exe` di luar installer NSIS, pastikan `WebView2Loader.dll` selalu berada di folder yang sama dengan file `.exe`.
 > - Untuk pemasangan `.apk` di HP Android, lakukan `zipalign` dan tanda tangan (`apksigner`) terlebih dahulu pada file `-unsigned.apk` hasil build release.
 
 ### Filter Repositori GitHub (`.gitignore`)
 
 Agar repositori tetap bersih, ringan, dan aman:
 - **Dipush ke GitHub**: kode sumber Rust (`crates/`, `src-tauri/src/`, `src-tauri/capabilities/`, `src-tauri/icons/`, `tauri.conf.json`), kode frontend (`ui/src/`, `ui/index.html`, konfigurasi Vite/TS), lockfile (`Cargo.lock`, `ui/package-lock.json`), panduan desain (`DESIGN.md`), dan gambar dokumentasi (`documentation/`).
-- **Diabaikan (tidak dipush)**: hasil kompilasi besar (`target/`, `src-tauri/target/`, `ui/node_modules/`, `ui/dist/`, `src-tauri/gen/`, `dist-release/`), installer/binary (`*.exe`, `*.msi`, `*.apk`, `*.aab`), file sensitif/signing key (`.env*`, `*.pem`, `*.key`, `*.keystore`, `*.jks`), serta state runtime lokal (`.landrop_resume/`, `*.part`, `settings.json`, `history.json`).
+- **Diabaikan (tidak dipush ke Git; binary rilis diunggah lewat GitHub Releases)**: hasil kompilasi besar (`target/`, `src-tauri/target/`, `ui/node_modules/`, `ui/dist/`, `src-tauri/gen/`, `dist-release/`), installer/binary (`*.exe`, `*.msi`, `*.apk`, `*.idsig`, `*.aab`), file sensitif/signing key (`.env*`, `*.pem`, `*.key`, `*.keystore`, `*.jks`), serta state runtime lokal (`.landrop_resume/`, `*.part`, `settings.json`, `history.json`).
 
 ## License
 

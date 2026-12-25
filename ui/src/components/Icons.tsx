@@ -210,6 +210,76 @@ export function CopyIcon({ size = 15, className }: IconProps) {
   );
 }
 
+export function SendIcon({ size = 16, className }: IconProps) {
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 20 20"
+      fill="none"
+      className={className}
+      aria-hidden="true"
+    >
+      <path d="M10 13.5V3.5" stroke="currentColor" strokeWidth="1.5" />
+      <path d="M6.2 7.2L10 3.5l3.8 3.7" stroke="currentColor" strokeWidth="1.5" />
+      <path d="M3.5 13v3.5h13V13" stroke="currentColor" strokeWidth="1.5" />
+    </svg>
+  );
+}
+
+export function ReceiveIcon({ size = 16, className }: IconProps) {
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 20 20"
+      fill="none"
+      className={className}
+      aria-hidden="true"
+    >
+      <path d="M10 3.5v10" stroke="currentColor" strokeWidth="1.5" />
+      <path d="M6.2 9.8L10 13.5l3.8-3.7" stroke="currentColor" strokeWidth="1.5" />
+      <path d="M3.5 13v3.5h13V13" stroke="currentColor" strokeWidth="1.5" />
+    </svg>
+  );
+}
+
+export function HistoryIcon({ size = 16, className }: IconProps) {
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 20 20"
+      fill="none"
+      className={className}
+      aria-hidden="true"
+    >
+      <circle cx="10" cy="10" r="6.8" stroke="currentColor" strokeWidth="1.5" />
+      <path d="M10 6.2v4.1l2.8 1.6" stroke="currentColor" strokeWidth="1.5" />
+    </svg>
+  );
+}
+
+export function SettingsIcon({ size = 16, className }: IconProps) {
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 20 20"
+      fill="none"
+      className={className}
+      aria-hidden="true"
+    >
+      <line x1="3" y1="5.5" x2="17" y2="5.5" stroke="currentColor" strokeWidth="1.5" />
+      <rect x="6" y="3.8" width="3.4" height="3.4" fill="var(--surface)" stroke="currentColor" strokeWidth="1.5" />
+      <line x1="3" y1="10" x2="17" y2="10" stroke="currentColor" strokeWidth="1.5" />
+      <rect x="11" y="8.3" width="3.4" height="3.4" fill="var(--surface)" stroke="currentColor" strokeWidth="1.5" />
+      <line x1="3" y1="14.5" x2="17" y2="14.5" stroke="currentColor" strokeWidth="1.5" />
+      <rect x="7.5" y="12.8" width="3.4" height="3.4" fill="var(--surface)" stroke="currentColor" strokeWidth="1.5" />
+    </svg>
+  );
+}
+
 export function ThemeIcon({ dark, size = 16 }: { dark: boolean; size?: number }) {
   if (dark) {
     return (

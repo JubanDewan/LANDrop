@@ -18,6 +18,8 @@ src-tauri/gen/
 *.exe
 *.msi
 *.apk
+*.apk.idsig
+*.idsig
 *.aab
 *.dmg
 *.AppImage

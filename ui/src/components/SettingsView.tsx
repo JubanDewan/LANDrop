@@ -1,6 +1,12 @@
 import { useEffect, useState } from "react";
 import type { AppSettings, ConflictPolicy, DeviceInfo, ThemeMode } from "../types";
-import { isTauriRuntime, pickSaveDirectoryDialog } from "../api";
+import {
+  getAndroidPublicDownloadDir,
+  isAndroidNative,
+  isTauriRuntime,
+  pickSaveDirectoryDialog,
+  requestAndroidStoragePermission,
+} from "../api";
 import { FolderIcon, ShieldCheckIcon, ThemeIcon } from "./Icons";
 
 const PARALLEL_STREAM_OPTIONS = [1, 2, 4, 6, 8, 10, 12, 16] as const;
@@ -21,6 +27,7 @@ function streamHintText(streams: number): string {
 interface SettingsViewProps {
   settings: AppSettings;
   selfInfo: DeviceInfo;
+  androidDirectAccess: boolean;
   onSaveSettings: (next: AppSettings) => Promise<void>;
   onChangeTheme: (mode: ThemeMode) => Promise<void>;
 }
@@ -28,12 +35,15 @@ interface SettingsViewProps {
 export function SettingsView({
   settings,
   selfInfo,
+  androidDirectAccess,
   onSaveSettings,
   onChangeTheme,
 }: SettingsViewProps) {
   const [draft, setDraft] = useState<AppSettings>(settings);
   const [saving, setSaving] = useState(false);
   const [feedback, setFeedback] = useState<{ kind: "ok" | "err"; text: string } | null>(null);
+  const isAndroid = isAndroidNative();
+  const androidPublicDir = getAndroidPublicDownloadDir();
 
   useEffect(() => {
     setDraft(settings);
@@ -106,7 +116,7 @@ export function SettingsView({
               className={`theme-option ${draft.theme_mode === "system" ? "active" : ""}`}
               onClick={() => void handleThemePick("system")}
             >
-              Ikuti Sistem
+              Sistem
             </button>
             <button
               type="button"
@@ -116,7 +126,7 @@ export function SettingsView({
               onClick={() => void handleThemePick("light")}
             >
               <ThemeIcon dark={true} size={15} />
-              Mode Terang
+              Terang
             </button>
             <button
               type="button"
@@ -126,7 +136,7 @@ export function SettingsView({
               onClick={() => void handleThemePick("dark")}
             >
               <ThemeIcon dark={false} size={15} />
-              Mode Gelap
+              Gelap
             </button>
           </div>
           <span className="field-hint">
@@ -151,21 +161,54 @@ export function SettingsView({
 
         <div className="field">
           <label htmlFor="setting-save-dir">Folder Penyimpanan File Masuk</label>
-          <div style={{ display: "flex", gap: 8 }}>
-            <input
-              id="setting-save-dir"
-              className="input mono-tabular"
-              type="text"
-              value={draft.save_dir}
-              onChange={(e) => setDraft({ ...draft, save_dir: e.target.value })}
-            />
-            {isTauriRuntime() && (
-              <button type="button" className="btn" onClick={() => void handlePickFolder()}>
-                <FolderIcon size={15} />
-                Pilih
-              </button>
-            )}
-          </div>
+          {isAndroid ? (
+            <>
+              <input
+                id="setting-save-dir"
+                className="input mono-tabular"
+                type="text"
+                value={androidPublicDir}
+                readOnly
+              />
+              <span className="field-hint">
+                File hasil terima di Android otomatis disimpan ke folder{" "}
+                <strong className="mono-tabular">Downloads/LAN-Drop</strong>.
+              </span>
+              <div style={{ marginTop: 6, display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                {androidDirectAccess ? (
+                  <span className="badge-inline verified">
+                    <ShieldCheckIcon size={13} />
+                    Akses penyimpanan langsung aktif
+                  </span>
+                ) : (
+                  <button
+                    type="button"
+                    className="btn btn-compact"
+                    onClick={() => requestAndroidStoragePermission()}
+                  >
+                    <FolderIcon size={15} />
+                    Aktifkan Akses Langsung (File Besar)
+                  </button>
+                )}
+              </div>
+            </>
+          ) : (
+            <div style={{ display: "flex", gap: 8 }}>
+              <input
+                id="setting-save-dir"
+                className="input mono-tabular"
+                type="text"
+                value={draft.save_dir}
+                onChange={(e) => setDraft({ ...draft, save_dir: e.target.value })}
+              />
+              {isTauriRuntime() && (
+                <button type="button" className="btn" onClick={() => void handlePickFolder()}>
+                  <FolderIcon size={15} />
+                  Pilih
+                </button>
+              )}
+            </div>
+          )}
         </div>
 
         <div className="field">

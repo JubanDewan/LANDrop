@@ -246,11 +246,11 @@ impl ResumeStore {
 pub fn default_download_dir() -> PathBuf {
     if let Some(user_dirs) = directories::UserDirs::new() {
         if let Some(dl) = user_dirs.download_dir() {
-            return dl.join("LANDrop");
+            return dl.join("LAN-Drop");
         }
-        return user_dirs.home_dir().join("LANDrop");
+        return user_dirs.home_dir().join("LAN-Drop");
     }
-    std::env::temp_dir().join("LANDrop")
+    std::env::temp_dir().join("LAN-Drop")
 }
 
 pub fn default_config_dir() -> PathBuf {
@@ -287,6 +287,25 @@ impl HistoryStore {
         items.truncate(500);
         let data = serde_json::to_vec_pretty(&items)?;
         std::fs::write(&self.path, data)?;
+        Ok(items)
+    }
+
+    pub fn update_save_path(&self, id: &str, save_path: String) -> Result<Vec<HistoryEntry>> {
+        let mut items = self.load();
+        let mut changed = false;
+        for item in items.iter_mut() {
+            if item.id == id {
+                item.save_path = Some(save_path.clone());
+                changed = true;
+            }
+        }
+        if changed {
+            if let Some(parent) = self.path.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            let data = serde_json::to_vec_pretty(&items)?;
+            std::fs::write(&self.path, data)?;
+        }
         Ok(items)
     }
 

@@ -5,6 +5,7 @@ import { CloseIcon, CopyIcon } from "./Icons";
 
 interface FallbackModalProps {
   open: boolean;
+  initialTab?: "receive" | "send";
   selfInfo: DeviceInfo;
   qrSvg: string;
   qrPayload: string;
@@ -14,17 +15,25 @@ interface FallbackModalProps {
 
 export function FallbackModal({
   open,
+  initialTab = "receive",
   selfInfo,
   qrSvg,
   qrPayload,
   onClose,
   onConnectManual,
 }: FallbackModalProps) {
-  const [tab, setTab] = useState<"receive" | "send">("receive");
+  const [tab, setTab] = useState<"receive" | "send">(initialTab);
   const [input, setInput] = useState("");
   const [connecting, setConnecting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [copiedField, setCopiedField] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (open) {
+      setTab(initialTab);
+      setError(null);
+    }
+  }, [open, initialTab]);
 
   useEffect(() => {
     if (!open) return;

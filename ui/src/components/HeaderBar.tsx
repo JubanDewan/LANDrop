@@ -1,6 +1,7 @@
 import type { DeviceInfo, NetworkStatus } from "../types";
+import { HistoryIcon, ReceiveIcon, SendIcon, SettingsIcon } from "./Icons";
 
-export type AppView = "send" | "history" | "settings";
+export type AppView = "send" | "receive" | "history" | "settings";
 
 interface HeaderBarProps {
   selfInfo: DeviceInfo;
@@ -8,6 +9,7 @@ interface HeaderBarProps {
   activeView: AppView;
   onSelectView: (view: AppView) => void;
   historyCount: number;
+  stagedCount: number;
 }
 
 export function HeaderBar({
@@ -16,6 +18,7 @@ export function HeaderBar({
   activeView,
   onSelectView,
   historyCount,
+  stagedCount,
 }: HeaderBarProps) {
   const statusLabel = network.online
     ? `Terlihat di Wi-Fi ${network.network_name ? `"${network.network_name}"` : "Lokal"}`
@@ -57,7 +60,21 @@ export function HeaderBar({
               className="nav-tab"
               onClick={() => onSelectView("send")}
             >
-              Perangkat
+              <SendIcon size={15} />
+              Pengirim
+              {stagedCount > 0 && (
+                <span className="badge-inline mono-tabular">{stagedCount}</span>
+              )}
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeView === "receive"}
+              className="nav-tab"
+              onClick={() => onSelectView("receive")}
+            >
+              <ReceiveIcon size={15} />
+              Penerima
             </button>
             <button
               type="button"
@@ -66,6 +83,7 @@ export function HeaderBar({
               className="nav-tab"
               onClick={() => onSelectView("history")}
             >
+              <HistoryIcon size={15} />
               Riwayat
               {historyCount > 0 && (
                 <span className="badge-inline mono-tabular">{historyCount}</span>
@@ -78,6 +96,7 @@ export function HeaderBar({
               className="nav-tab"
               onClick={() => onSelectView("settings")}
             >
+              <SettingsIcon size={15} />
               Pengaturan
             </button>
           </nav>
@@ -92,7 +111,18 @@ export function HeaderBar({
           className="mobile-nav-btn"
           onClick={() => onSelectView("send")}
         >
-          <span>Perangkat</span>
+          <SendIcon size={17} />
+          <span>Pengirim{stagedCount > 0 ? ` (${stagedCount})` : ""}</span>
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={activeView === "receive"}
+          className="mobile-nav-btn"
+          onClick={() => onSelectView("receive")}
+        >
+          <ReceiveIcon size={17} />
+          <span>Penerima</span>
         </button>
         <button
           type="button"
@@ -101,7 +131,8 @@ export function HeaderBar({
           className="mobile-nav-btn"
           onClick={() => onSelectView("history")}
         >
-          <span>Riwayat{historyCount > 0 ? ` (${historyCount})` : ""}</span>
+          <HistoryIcon size={17} />
+          <span>Riwayat</span>
         </button>
         <button
           type="button"
@@ -110,6 +141,7 @@ export function HeaderBar({
           className="mobile-nav-btn"
           onClick={() => onSelectView("settings")}
         >
+          <SettingsIcon size={17} />
           <span>Pengaturan</span>
         </button>
       </nav>

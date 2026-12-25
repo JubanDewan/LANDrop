@@ -2,21 +2,26 @@ use landrop_core::{
     clamp_parallel_streams, default_config_dir, default_device_alias, default_download_dir,
     detect_local_ipv4, detect_network_status, encode_room_code, parse_manual_target, probe_peer,
     render_qr_svg, send_paths, send_text, ApprovalCallback, ConflictPolicy, DeviceInfo, DeviceOs,
-    DiscoveredPeer, DiscoveryService, EphemeralTlsIdentity, HistoryEntry, HistoryStore,
-    IncomingOfferEvent, NetworkStatus, PeerEndpoint, QrConnectionPayload, SendOptions,
-    ServerConfigOptions, TransferDirection, TransferKind, TransferPhase, TransferProgressEvent,
-    TransferServer, UserApprovalDecision, DEFAULT_PARALLEL_STREAMS,
+    DiscoveredPeer, DiscoveryService, EphemeralTlsIdentity, FileProgressSnapshot, HistoryEntry,
+    HistoryStore, IncomingOfferEvent, NetworkStatus, PeerEndpoint, QrConnectionPayload,
+    SendOptions, ServerConfigOptions, TransferDirection, TransferKind, TransferPhase,
+    TransferProgressEvent, TransferServer, UserApprovalDecision, DEFAULT_PARALLEL_STREAMS,
     DEFAULT_SEGMENT_THRESHOLD_BYTES, DEFAULT_TRANSFER_PORT,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Emitter, Manager, State};
+use tauri_plugin_fs::{FilePath, FsExt, OpenOptions};
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
+
+#[cfg(target_os = "android")]
+const ANDROID_PUBLIC_DOWNLOAD_DIR: &str = "/storage/emulated/0/Download/LAN-Drop";
 
 fn now_ms() -> i64 {
     SystemTime::now()
@@ -27,6 +32,259 @@ fn now_ms() -> i64 {
 
 fn default_parallel_streams_setting() -> usize {
     DEFAULT_PARALLEL_STREAMS
+}
+
+fn is_dir_writable(dir: &Path) -> bool {
+    if std::fs::create_dir_all(dir).is_err() {
+        return false;
+    }
+    let probe = dir.join(format!(".landrop_probe_{}", uuid::Uuid::new_v4()));
+    match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&probe)
+    {
+        Ok(_) => {
+            let _ = std::fs::remove_file(&probe);
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+fn detect_default_save_dir(app: &AppHandle, config_dir: &Path) -> PathBuf {
+    #[cfg(target_os = "android")]
+    {
+        let public_dir = PathBuf::from(ANDROID_PUBLIC_DOWNLOAD_DIR);
+        if is_dir_writable(&public_dir) {
+            return public_dir;
+        }
+        let staging = config_dir.join("LAN-Drop-Staging");
+        let _ = std::fs::create_dir_all(&staging);
+        return staging;
+    }
+
+    #[cfg(not(target_os = "android"))]
+    {
+        if let Ok(dl) = app.path().download_dir() {
+            let candidate = dl.join("LAN-Drop");
+            if is_dir_writable(&candidate) {
+                return candidate;
+            }
+        }
+        let core_default = default_download_dir();
+        if is_dir_writable(&core_default) {
+            return core_default;
+        }
+        let fallback = config_dir.join("LAN-Drop");
+        let _ = std::fs::create_dir_all(&fallback);
+        fallback
+    }
+}
+
+fn sanitize_filename(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .map(|c| match c {
+            '/' | '\\' | ':' | '\0' | '*' | '?' | '"' | '<' | '>' | '|' => '_',
+            _ => c,
+        })
+        .collect();
+    let trimmed = cleaned.trim().trim_matches('.');
+    if trimmed.is_empty() {
+        format!("file_{}", now_ms())
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn percent_decode_lossy(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
+                if let Ok(val) = u8::from_str_radix(hex, 16) {
+                    out.push(val);
+                    i += 3;
+                    continue;
+                }
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn derive_name_from_uri(uri_str: &str) -> String {
+    let decoded = percent_decode_lossy(uri_str);
+    let tail = decoded
+        .rsplit(['/', ':'])
+        .find(|seg| !seg.trim().is_empty())
+        .unwrap_or("file");
+    let without_query = tail.split('?').next().unwrap_or(tail);
+    sanitize_filename(without_query)
+}
+
+fn unique_file_in_dir(dir: &Path, filename: &str) -> PathBuf {
+    let base = Path::new(filename);
+    let initial = dir.join(filename);
+    if !initial.exists() {
+        return initial;
+    }
+    let stem = base
+        .file_stem()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| "file".to_string());
+    let ext = base.extension().map(|e| e.to_string_lossy().to_string());
+    for idx in 1u32..=10_000 {
+        let name = match &ext {
+            Some(e) if !e.is_empty() => format!("{} ({}).{}", stem, idx, e),
+            _ => format!("{} ({})", stem, idx),
+        };
+        let cand = dir.join(name);
+        if !cand.exists() {
+            return cand;
+        }
+    }
+    dir.join(format!("{}_{}", stem, uuid::Uuid::new_v4()))
+}
+
+fn dir_stats_recursive(dir: &Path) -> (usize, u64) {
+    let mut count = 0usize;
+    let mut total = 0u64;
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(cur) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&cur) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            if meta.is_dir() {
+                stack.push(path);
+            } else if meta.is_file() {
+                count += 1;
+                total = total.saturating_add(meta.len());
+            }
+        }
+    }
+    (count, total)
+}
+
+fn stage_outgoing_inputs(
+    app: &AppHandle,
+    transfer_id: &str,
+    items: &[OutgoingPathInput],
+) -> Result<(Vec<PathBuf>, Option<PathBuf>), String> {
+    let mut resolved = Vec::with_capacity(items.len());
+    let mut staging_dir: Option<PathBuf> = None;
+
+    for item in items {
+        let raw = item.path.trim();
+        if raw.is_empty() {
+            continue;
+        }
+        if raw.starts_with("content://") {
+            let url = url::Url::parse(raw)
+                .map_err(|e| format!("URI file Android tidak valid: {}", e))?;
+
+            let dir = match &staging_dir {
+                Some(d) => d.clone(),
+                None => {
+                    let cache_base = app
+                        .path()
+                        .app_cache_dir()
+                        .unwrap_or_else(|_| std::env::temp_dir());
+                    let d = cache_base.join("landrop_outgoing").join(transfer_id);
+                    std::fs::create_dir_all(&d)
+                        .map_err(|e| format!("Gagal menyiapkan folder sementara: {}", e))?;
+                    staging_dir = Some(d.clone());
+                    d
+                }
+            };
+
+            let preferred_name = item
+                .display_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(sanitize_filename)
+                .unwrap_or_else(|| derive_name_from_uri(raw));
+            let dest_path = unique_file_in_dir(&dir, &preferred_name);
+
+            let mut opts = OpenOptions::new();
+            opts.read(true);
+            let mut reader = app
+                .fs()
+                .open(FilePath::Url(url), opts)
+                .map_err(|e| format!("Tidak dapat membaca file \"{}\": {}", preferred_name, e))?;
+
+            let mut writer = std::fs::File::create(&dest_path)
+                .map_err(|e| format!("Gagal membuat cache untuk \"{}\": {}", preferred_name, e))?;
+            let mut buf = vec![0u8; 256 * 1024];
+            loop {
+                let n = reader.read(&mut buf).map_err(|e| {
+                    format!("Gagal membaca data file \"{}\": {}", preferred_name, e)
+                })?;
+                if n == 0 {
+                    break;
+                }
+                writer.write_all(&buf[..n]).map_err(|e| {
+                    format!("Gagal menulis cache untuk \"{}\": {}", preferred_name, e)
+                })?;
+            }
+            writer
+                .flush()
+                .map_err(|e| format!("Gagal menyelesaikan cache \"{}\": {}", preferred_name, e))?;
+
+            resolved.push(dest_path);
+        } else if raw.starts_with("file://") {
+            let url = url::Url::parse(raw)
+                .map_err(|e| format!("URL file tidak valid: {}", e))?;
+            let p = url
+                .to_file_path()
+                .map_err(|_| format!("Path file tidak valid: {}", raw))?;
+            if !p.exists() {
+                return Err(format!("File tidak ditemukan: {}", p.display()));
+            }
+            resolved.push(p);
+        } else {
+            let p = PathBuf::from(raw);
+            if !p.exists() {
+                return Err(format!("File atau folder tidak ditemukan: {}", p.display()));
+            }
+            resolved.push(p);
+        }
+    }
+
+    if resolved.is_empty() {
+        return Err("Tidak ada file valid yang siap dikirim.".to_string());
+    }
+    Ok((resolved, staging_dir))
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OutgoingPathInput {
+    pub path: String,
+    #[serde(default)]
+    pub display_name: Option<String>,
+    #[serde(default)]
+    pub size_hint: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SelectedItemSummary {
+    pub id: String,
+    pub path: String,
+    pub name: String,
+    pub size: u64,
+    pub is_dir: bool,
+    pub file_count: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -76,7 +334,9 @@ struct PendingOfferEntry {
 #[derive(Clone)]
 struct ResumableSendContext {
     endpoint: PeerEndpoint,
-    paths: Vec<PathBuf>,
+    items: Vec<OutgoingPathInput>,
+    resolved_paths: Option<Vec<PathBuf>>,
+    staging_dir: Option<PathBuf>,
     cancel: CancellationToken,
 }
 
@@ -97,6 +357,13 @@ impl AppState {
             if let Ok(mut s) = serde_json::from_slice::<AppSettings>(&bytes) {
                 if s.save_dir.trim().is_empty() {
                     s.save_dir = fallback_save_dir.to_string_lossy().to_string();
+                }
+                #[cfg(target_os = "android")]
+                {
+                    let pub_dir = PathBuf::from(ANDROID_PUBLIC_DOWNLOAD_DIR);
+                    if s.save_dir.contains("/Android/data/") && is_dir_writable(&pub_dir) {
+                        s.save_dir = ANDROID_PUBLIC_DOWNLOAD_DIR.to_string();
+                    }
                 }
                 return s;
             }
@@ -174,7 +441,53 @@ fn get_app_snapshot(state: State<'_, Arc<AppState>>) -> AppSnapshot {
 
 #[tauri::command]
 fn refresh_network_and_peers(state: State<'_, Arc<AppState>>) -> AppSnapshot {
+    state.discovery.trigger_announce();
     state.snapshot()
+}
+
+#[tauri::command]
+fn sync_android_storage_dir(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+) -> Result<AppSnapshot, String> {
+    #[cfg(target_os = "android")]
+    {
+        let pub_dir = PathBuf::from(ANDROID_PUBLIC_DOWNLOAD_DIR);
+        if is_dir_writable(&pub_dir) {
+            state
+                .server
+                .set_save_dir(pub_dir.clone())
+                .map_err(|e| e.to_string())?;
+            let updated_settings = {
+                let mut guard = state.settings.lock().unwrap();
+                guard.save_dir = ANDROID_PUBLIC_DOWNLOAD_DIR.to_string();
+                guard.clone()
+            };
+            let _ = state.save_settings_disk(&updated_settings);
+        }
+    }
+    let snap = state.snapshot();
+    let _ = app.emit("snapshot-updated", &snap);
+    Ok(snap)
+}
+
+#[tauri::command]
+fn update_history_save_path(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    transfer_id: String,
+    save_path: String,
+) -> Result<(), String> {
+    if let Ok(mut map) = state.active_transfers.lock() {
+        if let Some(evt) = map.get_mut(&transfer_id) {
+            evt.save_dir = Some(save_path.clone());
+            let _ = app.emit("transfer-progress", evt.clone());
+        }
+    }
+    if let Ok(updated) = state.history_store.update_save_path(&transfer_id, save_path) {
+        let _ = app.emit("history-updated", &updated);
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -202,6 +515,7 @@ fn update_settings(
         .server
         .set_default_conflict_policy(clean.default_conflict_policy);
     state.discovery.update_local_alias(clean.alias.clone());
+    state.discovery.trigger_announce();
 
     {
         let mut guard = state.settings.lock().unwrap();
@@ -212,6 +526,96 @@ fn update_settings(
     let snap = state.snapshot();
     let _ = app.emit("snapshot-updated", &snap);
     Ok(snap)
+}
+
+#[tauri::command]
+async fn inspect_selected_paths(
+    app: AppHandle,
+    items: Vec<OutgoingPathInput>,
+) -> Result<Vec<SelectedItemSummary>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut results = Vec::with_capacity(items.len());
+        for item in items {
+            let raw = item.path.trim();
+            if raw.is_empty() {
+                continue;
+            }
+            if raw.starts_with("content://") {
+                let name = item
+                    .display_name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(sanitize_filename)
+                    .unwrap_or_else(|| derive_name_from_uri(raw));
+                let mut size = item.size_hint.unwrap_or(0);
+                if size == 0 {
+                    if let Ok(url) = url::Url::parse(raw) {
+                        let mut opts = OpenOptions::new();
+                        opts.read(true);
+                        if let Ok(file) = app.fs().open(FilePath::Url(url), opts) {
+                            if let Ok(meta) = file.metadata() {
+                                size = meta.len();
+                            }
+                        }
+                    }
+                }
+                results.push(SelectedItemSummary {
+                    id: uuid::Uuid::new_v4().to_string(),
+                    path: raw.to_string(),
+                    name,
+                    size,
+                    is_dir: false,
+                    file_count: 1,
+                });
+            } else {
+                let p = if raw.starts_with("file://") {
+                    url::Url::parse(raw)
+                        .ok()
+                        .and_then(|u| u.to_file_path().ok())
+                        .ok_or_else(|| format!("URL file tidak valid: {}", raw))?
+                } else {
+                    PathBuf::from(raw)
+                };
+                let meta = std::fs::metadata(&p)
+                    .map_err(|_| format!("File atau folder tidak dapat diakses: {}", p.display()))?;
+                let name = item
+                    .display_name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.to_string())
+                    .unwrap_or_else(|| {
+                        p.file_name()
+                            .map(|n| n.to_string_lossy().to_string())
+                            .unwrap_or_else(|| p.to_string_lossy().to_string())
+                    });
+                if meta.is_dir() {
+                    let (file_count, total_size) = dir_stats_recursive(&p);
+                    results.push(SelectedItemSummary {
+                        id: uuid::Uuid::new_v4().to_string(),
+                        path: p.to_string_lossy().to_string(),
+                        name,
+                        size: total_size,
+                        is_dir: true,
+                        file_count,
+                    });
+                } else {
+                    results.push(SelectedItemSummary {
+                        id: uuid::Uuid::new_v4().to_string(),
+                        path: p.to_string_lossy().to_string(),
+                        name,
+                        size: meta.len(),
+                        is_dir: false,
+                        file_count: 1,
+                    });
+                }
+            }
+        }
+        Ok(results)
+    })
+    .await
+    .map_err(|e| format!("Gagal memeriksa file terpilih: {}", e))?
 }
 
 #[tauri::command]
@@ -241,9 +645,9 @@ async fn send_files_to_peer(
     app: AppHandle,
     state: State<'_, Arc<AppState>>,
     peer_id: String,
-    paths: Vec<String>,
+    items: Vec<OutgoingPathInput>,
 ) -> Result<String, String> {
-    if paths.is_empty() {
+    if items.is_empty() {
         return Err("Pilih minimal satu file atau folder untuk dikirim.".to_string());
     }
     let peer = state
@@ -251,9 +655,8 @@ async fn send_files_to_peer(
         .peers()
         .into_iter()
         .find(|p| p.device_id == peer_id)
-        .ok_or_else(|| "Perangkat tujuan tidak lagi ditemukan.".to_string())?;
+        .ok_or_else(|| "Perangkat tujuan tidak lagi ditemukan di jaringan lokal.".to_string())?;
 
-    let path_bufs: Vec<PathBuf> = paths.into_iter().map(PathBuf::from).collect();
     let transfer_id = uuid::Uuid::new_v4().to_string();
     let endpoint = PeerEndpoint {
         ip: peer.ip.clone(),
@@ -267,12 +670,76 @@ async fn send_files_to_peer(
         os_hint: Some(peer.os),
     };
 
+    let parallel_streams = {
+        let s = state.settings.lock().unwrap();
+        clamp_parallel_streams(s.parallel_streams)
+    };
+    let title = if items.len() == 1 {
+        items[0]
+            .display_name
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| derive_name_from_uri(&items[0].path))
+    } else {
+        format!("{} file terpilih", items.len())
+    };
+    let total_hint: u64 = items.iter().filter_map(|i| i.size_hint).sum();
+    let initial_files: Vec<FileProgressSnapshot> = items
+        .iter()
+        .enumerate()
+        .map(|(idx, it)| FileProgressSnapshot {
+            file_id: format!("prep-{}", idx),
+            relative_path: it
+                .display_name
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| derive_name_from_uri(&it.path)),
+            size: it.size_hint.unwrap_or(0),
+            bytes_transferred: 0,
+            sha256_verified: false,
+            sha256: None,
+            skipped: false,
+            saved_path: None,
+        })
+        .collect();
+
+    let initial_evt = TransferProgressEvent {
+        transfer_id: transfer_id.clone(),
+        direction: TransferDirection::Send,
+        peer_name: peer.alias.clone(),
+        peer_os: peer.os,
+        peer_ip: peer.ip.clone(),
+        kind: TransferKind::Files,
+        title,
+        phase: TransferPhase::PendingApproval,
+        bytes_transferred: 0,
+        total_bytes: total_hint,
+        percent: 0.0,
+        speed_bytes_per_sec: 0.0,
+        eta_seconds: None,
+        current_file: None,
+        files: initial_files,
+        verification_code: None,
+        error_message: None,
+        resumable: false,
+        save_dir: None,
+        on_the_fly_folder: false,
+        parallel_streams,
+    };
+
+    if let Ok(mut map) = state.active_transfers.lock() {
+        map.insert(transfer_id.clone(), initial_evt.clone());
+    }
+    let _ = app.emit("transfer-progress", &initial_evt);
+
     spawn_outgoing_transfer(
         app,
         Arc::clone(&state),
         transfer_id.clone(),
         endpoint,
-        path_bufs,
+        items,
+        None,
+        None,
     );
 
     Ok(transfer_id)
@@ -295,9 +762,66 @@ async fn resume_transfer(
         Arc::clone(&state),
         transfer_id,
         ctx.endpoint,
-        ctx.paths,
+        ctx.items,
+        ctx.resolved_paths,
+        ctx.staging_dir,
     );
     Ok(())
+}
+
+fn emit_send_failure(
+    app: &AppHandle,
+    state: &Arc<AppState>,
+    transfer_id: &str,
+    endpoint: &PeerEndpoint,
+    err_msg: String,
+    resumable: bool,
+) {
+    let evt = {
+        let mut map = state.active_transfers.lock().unwrap();
+        let entry = map
+            .entry(transfer_id.to_string())
+            .or_insert_with(|| TransferProgressEvent {
+                transfer_id: transfer_id.to_string(),
+                direction: TransferDirection::Send,
+                peer_name: endpoint
+                    .alias_hint
+                    .clone()
+                    .unwrap_or_else(|| endpoint.ip.clone()),
+                peer_os: endpoint.os_hint.unwrap_or(DeviceOs::Unknown),
+                peer_ip: endpoint.ip.clone(),
+                kind: TransferKind::Files,
+                title: "Pengiriman File".to_string(),
+                phase: TransferPhase::Failed,
+                bytes_transferred: 0,
+                total_bytes: 0,
+                percent: 0.0,
+                speed_bytes_per_sec: 0.0,
+                eta_seconds: None,
+                current_file: None,
+                files: Vec::new(),
+                verification_code: None,
+                error_message: None,
+                resumable: false,
+                save_dir: None,
+                on_the_fly_folder: false,
+                parallel_streams: 1,
+            });
+        if matches!(entry.phase, TransferPhase::Cancelled) {
+            return;
+        }
+        entry.phase = if resumable {
+            TransferPhase::PausedDisconnected
+        } else {
+            TransferPhase::Failed
+        };
+        entry.resumable = resumable;
+        entry.speed_bytes_per_sec = 0.0;
+        entry.eta_seconds = None;
+        entry.error_message = Some(err_msg);
+        entry.clone()
+    };
+    let _ = app.emit("transfer-progress", &evt);
 }
 
 fn spawn_outgoing_transfer(
@@ -305,7 +829,9 @@ fn spawn_outgoing_transfer(
     state: Arc<AppState>,
     transfer_id: String,
     endpoint: PeerEndpoint,
-    paths: Vec<PathBuf>,
+    items: Vec<OutgoingPathInput>,
+    existing_resolved: Option<Vec<PathBuf>>,
+    existing_staging_dir: Option<PathBuf>,
 ) {
     let cancel = CancellationToken::new();
     {
@@ -314,7 +840,9 @@ fn spawn_outgoing_transfer(
             transfer_id.clone(),
             ResumableSendContext {
                 endpoint: endpoint.clone(),
-                paths: paths.clone(),
+                items: items.clone(),
+                resolved_paths: existing_resolved.clone(),
+                staging_dir: existing_staging_dir.clone(),
                 cancel: cancel.clone(),
             },
         );
@@ -323,7 +851,10 @@ fn spawn_outgoing_transfer(
     let sender_info = state.server.local_info();
     let (chunk_size, parallel_streams) = {
         let s = state.settings.lock().unwrap();
-        (s.chunk_size_kb * 1024, clamp_parallel_streams(s.parallel_streams))
+        (
+            s.chunk_size_kb * 1024,
+            clamp_parallel_streams(s.parallel_streams),
+        )
     };
     let state_cb = Arc::clone(&state);
     let app_cb = app.clone();
@@ -342,11 +873,87 @@ fn spawn_outgoing_transfer(
         segment_threshold_bytes: DEFAULT_SEGMENT_THRESHOLD_BYTES,
         approval_timeout_secs: 30,
         auto_reconnect_attempts: 2,
-        cancel,
+        cancel: cancel.clone(),
         fault_abort_after_bytes: None,
     };
 
     tauri::async_runtime::spawn(async move {
+        let (paths, staging_dir) = if let Some(prev) = existing_resolved {
+            if prev.iter().all(|p| p.exists()) {
+                (prev, existing_staging_dir)
+            } else {
+                let app_stage = app.clone();
+                let tid_stage = transfer_id.clone();
+                let items_stage = items.clone();
+                match tauri::async_runtime::spawn_blocking(move || {
+                    stage_outgoing_inputs(&app_stage, &tid_stage, &items_stage)
+                })
+                .await
+                {
+                    Ok(Ok(res)) => res,
+                    Ok(Err(msg)) => {
+                        emit_send_failure(&app, &state, &transfer_id, &endpoint, msg, false);
+                        state.outgoing_contexts.lock().unwrap().remove(&transfer_id);
+                        return;
+                    }
+                    Err(e) => {
+                        emit_send_failure(
+                            &app,
+                            &state,
+                            &transfer_id,
+                            &endpoint,
+                            format!("Gagal menyiapkan file: {}", e),
+                            false,
+                        );
+                        state.outgoing_contexts.lock().unwrap().remove(&transfer_id);
+                        return;
+                    }
+                }
+            }
+        } else {
+            let app_stage = app.clone();
+            let tid_stage = transfer_id.clone();
+            let items_stage = items.clone();
+            match tauri::async_runtime::spawn_blocking(move || {
+                stage_outgoing_inputs(&app_stage, &tid_stage, &items_stage)
+            })
+            .await
+            {
+                Ok(Ok(res)) => res,
+                Ok(Err(msg)) => {
+                    emit_send_failure(&app, &state, &transfer_id, &endpoint, msg, false);
+                    state.outgoing_contexts.lock().unwrap().remove(&transfer_id);
+                    return;
+                }
+                Err(e) => {
+                    emit_send_failure(
+                        &app,
+                        &state,
+                        &transfer_id,
+                        &endpoint,
+                        format!("Gagal menyiapkan file: {}", e),
+                        false,
+                    );
+                    state.outgoing_contexts.lock().unwrap().remove(&transfer_id);
+                    return;
+                }
+            }
+        };
+
+        if let Ok(mut map) = state.outgoing_contexts.lock() {
+            if let Some(ctx) = map.get_mut(&transfer_id) {
+                ctx.resolved_paths = Some(paths.clone());
+                ctx.staging_dir = staging_dir.clone();
+            }
+        }
+
+        if cancel.is_cancelled() {
+            if let Some(dir) = staging_dir {
+                let _ = std::fs::remove_dir_all(dir);
+            }
+            return;
+        }
+
         let res = send_paths(
             endpoint.clone(),
             sender_info,
@@ -386,10 +993,14 @@ fn spawn_outgoing_transfer(
                         let _ = app.emit("history-updated", &updated);
                     }
                 }
+                if let Some(dir) = staging_dir {
+                    let _ = std::fs::remove_dir_all(dir);
+                }
                 state.outgoing_contexts.lock().unwrap().remove(&transfer_id);
             }
             Err(err) => {
                 tracing::warn!("Outgoing transfer {} ended: {}", transfer_id, err);
+                let is_cancelled = matches!(err, landrop_core::LandropError::Cancelled);
                 let is_resumable = matches!(
                     err,
                     landrop_core::LandropError::Interrupted {
@@ -397,7 +1008,20 @@ fn spawn_outgoing_transfer(
                         ..
                     }
                 );
+                if !is_cancelled {
+                    emit_send_failure(
+                        &app,
+                        &state,
+                        &transfer_id,
+                        &endpoint,
+                        err.to_string(),
+                        is_resumable,
+                    );
+                }
                 if !is_resumable {
+                    if let Some(dir) = staging_dir {
+                        let _ = std::fs::remove_dir_all(dir);
+                    }
                     state.outgoing_contexts.lock().unwrap().remove(&transfer_id);
                 }
             }
@@ -413,6 +1037,9 @@ async fn cancel_transfer(
 ) -> Result<(), String> {
     if let Some(ctx) = state.outgoing_contexts.lock().unwrap().remove(&transfer_id) {
         ctx.cancel.cancel();
+        if let Some(dir) = ctx.staging_dir {
+            let _ = std::fs::remove_dir_all(dir);
+        }
     }
     state
         .server
@@ -579,31 +1206,28 @@ pub fn run() {
 
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_fs::init())
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_clipboard_manager::init())
         .setup(|app| {
+            // Clear leftover temporary staging caches from previous sessions
+            if let Ok(cache_dir) = app.path().app_cache_dir() {
+                let _ = std::fs::remove_dir_all(cache_dir.join("landrop_outgoing"));
+                let _ = std::fs::remove_dir_all(cache_dir.join("landrop_kt_stage"));
+            }
+
             let config_dir = app
                 .path()
                 .app_local_data_dir()
                 .unwrap_or_else(|_| default_config_dir());
             let _ = std::fs::create_dir_all(&config_dir);
 
-            let fallback_save_dir = app
-                .path()
-                .download_dir()
-                .map(|d| d.join("LANDrop"))
-                .ok()
-                .filter(|d| std::fs::create_dir_all(d).is_ok())
-                .unwrap_or_else(|| {
-                    let local_dl = config_dir.join("Downloads");
-                    let _ = std::fs::create_dir_all(&local_dl);
-                    local_dl
-                });
+            let fallback_save_dir = detect_default_save_dir(app.handle(), &config_dir);
 
             let settings_path = config_dir.join("settings.json");
             let history_path = config_dir.join("history.json");
             let mut settings = AppState::load_settings(&settings_path, &fallback_save_dir);
-            if std::fs::create_dir_all(&settings.save_dir).is_err() {
+            if !is_dir_writable(Path::new(&settings.save_dir)) {
                 settings.save_dir = fallback_save_dir.to_string_lossy().to_string();
             }
             let history_store = Arc::new(HistoryStore::new(history_path.clone()));
@@ -670,8 +1294,6 @@ pub fn run() {
                 let server = match primary {
                     Ok(s) => s,
                     Err(_) => {
-                        // If default port 53317 is already occupied (e.g. second local instance),
-                        // bind cleanly to an ephemeral port.
                         TransferServer::start(
                             local_info.clone(),
                             tls_identity.clone(),
@@ -753,7 +1375,10 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             get_app_snapshot,
             refresh_network_and_peers,
+            sync_android_storage_dir,
+            update_history_save_path,
             update_settings,
+            inspect_selected_paths,
             connect_manual_peer,
             send_files_to_peer,
             resume_transfer,

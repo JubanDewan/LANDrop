@@ -10,18 +10,92 @@ import type {
   DiscoveredPeer,
   HistoryEntry,
   IncomingOfferEvent,
+  OutgoingPathInput,
   ReceivedTextEvent,
+  SelectedItemSummary,
+  ThemeMode,
   TransferProgressEvent,
 } from "./types";
+
+interface LandropAndroidBridge {
+  isAndroid(): boolean;
+  getPublicDownloadDir(): string;
+  hasDirectDownloadAccess(): boolean;
+  setSystemTheme(mode: string): void;
+  requestStoragePermission(): void;
+  inspectContentUri(uriString: string): string;
+  stageContentUriToCache(uriString: string, displayName: string): string;
+  exportReceivedFilesAsync(transferId: string, filesJson: string): void;
+  openDownloadsFolder(): boolean;
+}
 
 declare global {
   interface Window {
     __TAURI_INTERNALS__?: unknown;
+    __LANDROP_ANDROID__?: LandropAndroidBridge;
   }
 }
 
 export function isTauriRuntime(): boolean {
   return typeof window !== "undefined" && Boolean(window.__TAURI_INTERNALS__);
+}
+
+export function isAndroidNative(): boolean {
+  if (typeof window === "undefined") return false;
+  try {
+    if (window.__LANDROP_ANDROID__?.isAndroid()) return true;
+  } catch {
+    // Ignore bridge probe failure
+  }
+  return /Android/i.test(navigator.userAgent || "") && isTauriRuntime();
+}
+
+export function getAndroidPublicDownloadDir(): string {
+  try {
+    const dir = window.__LANDROP_ANDROID__?.getPublicDownloadDir();
+    if (dir) return dir;
+  } catch {
+    // Fallback below
+  }
+  return "/storage/emulated/0/Download/LAN-Drop";
+}
+
+export function hasAndroidDirectDownloadAccess(): boolean {
+  try {
+    return Boolean(window.__LANDROP_ANDROID__?.hasDirectDownloadAccess());
+  } catch {
+    return false;
+  }
+}
+
+export function syncAndroidSystemTheme(mode: ThemeMode): void {
+  try {
+    window.__LANDROP_ANDROID__?.setSystemTheme(mode);
+  } catch {
+    // Desktop or non-Android WebView
+  }
+}
+
+export function requestAndroidStoragePermission(): void {
+  try {
+    window.__LANDROP_ANDROID__?.requestStoragePermission();
+  } catch {
+    // Ignore on non-Android
+  }
+}
+
+export function exportReceivedFilesToAndroidDownloads(
+  transferId: string,
+  files: Array<{ savedPath: string; relativePath: string }>
+): void {
+  try {
+    window.__LANDROP_ANDROID__?.exportReceivedFilesAsync(
+      transferId,
+      JSON.stringify(files)
+    );
+  } catch {
+    // Ignore on non-Android
+  }
 }
 
 function buildBrowserPreviewSnapshot(): AppSnapshot {
@@ -31,7 +105,7 @@ function buildBrowserPreviewSnapshot(): AppSnapshot {
     | "dark"
     | null) ?? "system";
   const savedAlias = localStorage.getItem("landrop_preview_alias") || "Perangkat-Lokal";
-  const savedDir = localStorage.getItem("landrop_preview_dir") || "Downloads/LANDrop";
+  const savedDir = localStorage.getItem("landrop_preview_dir") || "Downloads/LAN-Drop";
   const savedStreams = Number(localStorage.getItem("landrop_preview_streams") || "4") || 4;
   const payload = JSON.stringify({
     v: 1,
@@ -93,6 +167,21 @@ export async function refreshNetworkAndPeers(): Promise<AppSnapshot> {
   return invoke<AppSnapshot>("refresh_network_and_peers");
 }
 
+export async function syncAndroidStorageDir(): Promise<AppSnapshot> {
+  if (!isTauriRuntime()) {
+    return buildBrowserPreviewSnapshot();
+  }
+  return invoke<AppSnapshot>("sync_android_storage_dir");
+}
+
+export async function updateHistorySavePath(
+  transferId: string,
+  savePath: string
+): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke("update_history_save_path", { transferId, savePath });
+}
+
 export async function updateSettings(settings: AppSettings): Promise<AppSnapshot> {
   if (!isTauriRuntime()) {
     localStorage.setItem("landrop_preview_theme", settings.theme_mode);
@@ -116,14 +205,56 @@ export async function connectManualPeer(input: string): Promise<DiscoveredPeer> 
   return invoke<DiscoveredPeer>("connect_manual_peer", { input });
 }
 
+function enrichPathInput(rawPath: string): OutgoingPathInput {
+  if (rawPath.startsWith("content://") && window.__LANDROP_ANDROID__) {
+    try {
+      const parsed = JSON.parse(
+        window.__LANDROP_ANDROID__.inspectContentUri(rawPath)
+      ) as { name?: string; size?: number; directPath?: string | null };
+      if (parsed.directPath) {
+        return {
+          path: parsed.directPath,
+          display_name: parsed.name || undefined,
+          size_hint: typeof parsed.size === "number" ? parsed.size : undefined,
+        };
+      }
+      return {
+        path: rawPath,
+        display_name: parsed.name || undefined,
+        size_hint: typeof parsed.size === "number" ? parsed.size : undefined,
+      };
+    } catch {
+      return { path: rawPath };
+    }
+  }
+  return { path: rawPath };
+}
+
+export async function inspectSelectedPaths(
+  items: OutgoingPathInput[]
+): Promise<SelectedItemSummary[]> {
+  if (items.length === 0) return [];
+  if (!isTauriRuntime()) {
+    return items.map((item, idx) => ({
+      id: `preview-${idx}-${Date.now()}`,
+      path: item.path,
+      name: item.display_name || item.path.split(/[\\/]/).pop() || item.path,
+      size: item.size_hint ?? 0,
+      is_dir: false,
+      file_count: 1,
+    }));
+  }
+  return invoke<SelectedItemSummary[]>("inspect_selected_paths", { items });
+}
+
 export async function sendFilesToPeer(
   peerId: string,
-  paths: string[]
+  items: OutgoingPathInput[]
 ): Promise<string> {
   if (!isTauriRuntime()) {
     throw new Error("Pengiriman file hanya aktif saat aplikasi dijalankan di Tauri.");
   }
-  return invoke<string>("send_files_to_peer", { peerId, paths });
+  return invoke<string>("send_files_to_peer", { peerId, items });
 }
 
 export async function resumeTransfer(transferId: string): Promise<void> {
@@ -169,29 +300,66 @@ export async function clearHistory(): Promise<void> {
 }
 
 export async function openInFileManager(path: string): Promise<void> {
+  if (isAndroidNative() && window.__LANDROP_ANDROID__) {
+    window.__LANDROP_ANDROID__.openDownloadsFolder();
+    return;
+  }
   if (!isTauriRuntime()) return;
   await invoke("open_in_file_manager", { path });
 }
 
-export async function pickFilesDialog(): Promise<string[]> {
-  if (!isTauriRuntime()) return [];
-  const selected = await openDialog({ multiple: true, directory: false });
-  if (!selected) return [];
-  return Array.isArray(selected) ? selected : [selected];
+function isDialogCancelledError(err: unknown): boolean {
+  const msg = (err instanceof Error ? err.message : String(err)).toLowerCase();
+  return msg.includes("cancel");
 }
 
-export async function pickFolderDialog(): Promise<string[]> {
-  if (!isTauriRuntime()) return [];
-  const selected = await openDialog({ multiple: false, directory: true });
-  if (!selected) return [];
-  return Array.isArray(selected) ? selected : [selected];
+export async function pickFilesDialog(): Promise<OutgoingPathInput[]> {
+  if (!isTauriRuntime()) {
+    throw new Error(
+      "Pemilihan file native aktif pada aplikasi desktop atau Android LANDrop."
+    );
+  }
+  try {
+    const selected = await openDialog({ multiple: true, directory: false });
+    if (!selected) return [];
+    const list = Array.isArray(selected) ? selected : [selected];
+    return list.filter(Boolean).map(enrichPathInput);
+  } catch (err) {
+    if (isDialogCancelledError(err)) return [];
+    throw err;
+  }
+}
+
+export async function pickFolderDialog(): Promise<OutgoingPathInput[]> {
+  if (!isTauriRuntime()) {
+    throw new Error(
+      "Pemilihan folder native aktif pada aplikasi desktop LANDrop."
+    );
+  }
+  if (isAndroidNative()) {
+    return pickFilesDialog();
+  }
+  try {
+    const selected = await openDialog({ multiple: false, directory: true });
+    if (!selected) return [];
+    const list = Array.isArray(selected) ? selected : [selected];
+    return list.filter(Boolean).map((p) => ({ path: p }));
+  } catch (err) {
+    if (isDialogCancelledError(err)) return [];
+    throw err;
+  }
 }
 
 export async function pickSaveDirectoryDialog(): Promise<string | null> {
-  if (!isTauriRuntime()) return null;
-  const selected = await openDialog({ multiple: false, directory: true });
-  if (!selected || Array.isArray(selected)) return null;
-  return selected;
+  if (!isTauriRuntime() || isAndroidNative()) return null;
+  try {
+    const selected = await openDialog({ multiple: false, directory: true });
+    if (!selected || Array.isArray(selected)) return null;
+    return selected;
+  } catch (err) {
+    if (isDialogCancelledError(err)) return null;
+    throw err;
+  }
 }
 
 export async function readClipboardText(): Promise<string> {

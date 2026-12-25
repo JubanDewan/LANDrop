@@ -112,6 +112,38 @@ impl DiscoveryService {
         self.upsert_peer(info, "manual");
     }
 
+    pub fn trigger_announce(&self) {
+        let Some(local) = self.local_info.read().ok().map(|d| d.clone()) else {
+            return;
+        };
+        let port = self.discovery_port;
+        tokio::spawn(async move {
+            let Ok(sock) = create_reusable_udp_socket(0) else {
+                return;
+            };
+            let pkt = UdpDiscoveryPacket::Announce {
+                device: local.clone(),
+            };
+            let Ok(bytes) = serde_json::to_vec(&pkt) else {
+                return;
+            };
+            let mcast = SocketAddr::V4(SocketAddrV4::new(MULTICAST_ADDR, port));
+            let bcast = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::BROADCAST, port));
+            let _ = sock.send_to(&bytes, mcast).await;
+            let _ = sock.send_to(&bytes, bcast).await;
+            if let Ok(ip) = local.ip.parse::<Ipv4Addr>() {
+                let octets = ip.octets();
+                if octets[0] != 127 {
+                    let directed = SocketAddr::V4(SocketAddrV4::new(
+                        Ipv4Addr::new(octets[0], octets[1], octets[2], 255),
+                        port,
+                    ));
+                    let _ = sock.send_to(&bytes, directed).await;
+                }
+            }
+        });
+    }
+
     pub fn shutdown(&self) {
         self.cancel.cancel();
     }
@@ -149,8 +181,17 @@ impl DiscoveryService {
                 last_seen_ms: now,
                 is_new,
             };
-            let prev = guard.insert(info.device_id, peer);
-            prev.is_none() || prev.map(|p| p.ip != guard.values().next().map(|v| v.ip.clone()).unwrap_or_default()).unwrap_or(true)
+            let prev = guard.insert(info.device_id, peer.clone());
+            match prev {
+                None => true,
+                Some(old) => {
+                    old.alias != peer.alias
+                        || old.ip != peer.ip
+                        || old.port != peer.port
+                        || old.fingerprint != peer.fingerprint
+                        || old.source != peer.source
+                }
+            }
         };
 
         if changed {
@@ -343,6 +384,18 @@ impl DiscoveryService {
                                 if let Ok(bytes) = serde_json::to_vec(&pkt) {
                                     let _ = send_sock.send_to(&bytes, mcast_dest).await;
                                     let _ = send_sock.send_to(&bytes, bcast_dest).await;
+                                    if let UdpDiscoveryPacket::Announce { ref device } = pkt {
+                                        if let Ok(ip) = device.ip.parse::<Ipv4Addr>() {
+                                            let octets = ip.octets();
+                                            if octets[0] != 127 {
+                                                let directed = SocketAddr::V4(SocketAddrV4::new(
+                                                    Ipv4Addr::new(octets[0], octets[1], octets[2], 255),
+                                                    send_svc.discovery_port,
+                                                ));
+                                                let _ = send_sock.send_to(&bytes, directed).await;
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -364,7 +417,10 @@ impl DiscoveryService {
                         };
                         match pkt {
                             UdpDiscoveryPacket::Announce { mut device } => {
-                                if device.ip.is_empty() || device.ip == "0.0.0.0" {
+                                if device.ip.is_empty()
+                                    || device.ip == "0.0.0.0"
+                                    || (device.ip == "127.0.0.1" && !src_addr.ip().is_loopback())
+                                {
                                     device.ip = src_addr.ip().to_string();
                                 }
                                 svc.upsert_peer(device, "udp");

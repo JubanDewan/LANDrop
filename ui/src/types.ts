@@ -141,6 +141,21 @@ export interface HistoryEntry {
   text_content: string | null;
 }
 
+export interface OutgoingPathInput {
+  path: string;
+  display_name?: string;
+  size_hint?: number;
+}
+
+export interface SelectedItemSummary {
+  id: string;
+  path: string;
+  name: string;
+  size: number;
+  is_dir: boolean;
+  file_count: number;
+}
+
 export interface AppSettings {
   alias: string;
   theme_mode: ThemeMode;
