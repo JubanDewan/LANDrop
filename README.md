@@ -14,7 +14,7 @@
 
 ## English
 
-**LANDrop** is an offline, LAN-first file, folder, and clipboard transfer application built with **Rust** and **Tauri v2** for **Windows** and **Android** (plus a standalone terminal CLI). Devices on the same local Wi-Fi discover each other automatically and transfer data over **TLS 1.3 + HTTP/2** without touching the internet.
+**LANDrop** is an offline, LAN-first file, folder, and clipboard transfer application built with **Rust** and **Tauri v2** for **Windows** and **Android**, plus a standalone terminal **CLI** (`landrop`). Devices on the same local Wi-Fi discover each other automatically and stream data over **TLS 1.3 + HTTP/2** without touching the internet.
 
 ### Core Architecture (4 Independent Layers)
 
@@ -23,13 +23,24 @@
 </p>
 
 1. **Discovery Engine (`crates/landrop-core/src/discovery.rs`, `identity.rs`)**
-   Detects active devices in real time using mDNS (`_dropapp._tcp.local.`) paired with a UDP multicast/broadcast fallback (`224.0.0.167:53318`). Includes a direct connection fallback (QR Code, `IP:Port`, and 6-character Crockford room codes) for public, dorm, or campus Wi-Fi networks that enable AP Isolation.
+   - Dual real-time local discovery using **mDNS (`_dropapp._tcp.local.`)** and **UDP Multicast/Broadcast (`224.0.0.167:53318`)** with 2.5s heartbeats, `Goodbye` packets on exit, and 12s peer expiry.
+   - Live self-identity status pill (device alias, Wi-Fi SSID / offline indicator, last two IPv4 octets) and Android `WifiManager.MulticastLock` support.
+   - **AP Isolation Bypass**: Direct connection via offline **QR Code SVG**, **6-character Crockford room code** (reconstructs local `IP:Port` on the same `/16` subnet without an internet server), `IP:Port`, or `landrop://` URI.
 2. **Security & Handshake (`crates/landrop-core/src/security.rs`, `server.rs`)**
-   Generates an ephemeral self-signed ECDSA P-256 TLS certificate per session. Both sender and receiver independently derive an identical 6-digit verification code (SAS) bound to both certificate SHA-256 fingerprints and the transfer ID. Incoming offers display a 30-second Accept/Decline prompt, verify available disk space before accepting, and enforce certificate fingerprint pinning against MITM.
+   - Per-session ephemeral self-signed **ECDSA P-256** TLS 1.3 certificates over HTTP/2 (ALPN `h2`).
+   - Symmetric **6-digit SAS verification code** derived independently by sender and receiver from both certificate SHA-256 fingerprints and the transfer ID, paired with strict certificate fingerprint pinning against MITM.
+   - **30-second Accept/Decline modal** (Desktop dialog / Android Bottom Sheet) with expandable file list, automatic **available disk space check** (disables Accept and returns HTTP `507` when storage is insufficient), and strict relative path sanitization against path traversal.
 3. **Chunked Streaming, Parallel Multi-Stream & Resume Engine (`crates/landrop-core/src/streaming.rs`, `client.rs`, `storage.rs`)**
-   Streams files directly from disk to network in 64 KB to 1 MB chunks with bounded channel backpressure so full files are never loaded into RAM. Supports configurable **Parallel Multi-Stream (`1x` to `16x` lanes)**: files `>= 16 MB` are split into parallel multi-part byte segments over concurrent TLS streams, and folders with many small files upload concurrently via a shared semaphore queue. Uses 64-bit (`u64`) offsets for files larger than 4 GB, calculates full-file SHA-256 checksums, persists exact completed byte ranges in `.landrop_resume` so interrupted transfers resume cleanly even across stream-count changes, and streams folders with on-the-fly deflate compression without temporary `.zip` files.
-4. **Swiss Utility UI & CLI (`src-tauri/`, `ui/`, `crates/landrop-cli/`)**
-   High-contrast solid-surface interface following Classic Paper (Light) and Deep Obsidian OLED (Dark) color tokens, tabular monospace telemetry (`MB/s`, ETA, IP suffix, 6-digit PIN, SHA-256), instant clipboard/text sharing with URL detection, grouped local history, and a standalone `landrop` CLI.
+   - Streams files directly from disk in **64 KB to 1 MB** chunks with bounded channel backpressure (never buffers entire files into RAM) and 64-bit (`u64`) offsets safe for files larger than 4 GB.
+   - **Parallel Multi-Stream (`1x` to `16x` lanes)**:
+     - Files `>= 16 MB` are split into parallel multi-part byte segments transferred across concurrent TLS streams and written directly to disjoint offsets in the receiver `.part` file.
+     - Folders with many small files upload concurrently through a shared semaphore file queue (`Parallel File Queue`).
+   - **On-the-fly Folder Streaming**: Transfers nested directories and empty folders with per-chunk deflate compression (automatically skipping already-compressed formats like `.mp4`, `.jpg`, `.zip`) without creating temporary `.zip` archives on disk.
+   - **Range-Based Resume & SHA-256 Verification**: Saves exact completed byte ranges in `.landrop_resume/<transfer_id>/checkpoint.json`. On Wi-Fi drops, switches to a warm Amber *Resume-First* state, retries automatically, and resumes only missing byte gaps (even if the user changes the parallel stream count) before verifying the full-file SHA-256 digest.
+4. **AirDrop+ Features, Swiss Utility UI & CLI (`src-tauri/`, `ui/`, `crates/landrop-cli/`)**
+   - Instant clipboard/text transfer with 1-click **Paste from Clipboard**, 1-click **Copy**, and automatic **Open Link** button for URLs.
+   - Drag-and-drop files onto peer cards, filename collision policies (**Keep Both** auto-numbering default, **Overwrite**, **Skip**), and local transfer history grouped by **Today**, **Yesterday**, and **Older**.
+   - High-contrast **Classic Paper (Light)** and **Deep Obsidian OLED (Dark)** themes controlled from Settings (`System / Light / Dark`), `tabular-nums` monospace live telemetry (`MB/s`, ETA, bytes, PIN, SHA-256), and responsive Desktop + Android layouts.
 
 ### Interface Showcase
 
@@ -49,7 +60,7 @@
 | :---: | :---: |
 | ![Text Composer Modal](documentation/10-text-composer-modal.png) | ![Verifying SHA-256](documentation/12-desktop-verifying-sha256.png) |
 
-| Grouped Transfer History | Settings & Theme Control |
+| Grouped Transfer History | Settings, Theme & Multi-Stream (`1x` - `16x`) |
 | :---: | :---: |
 | ![Transfer History](documentation/06-history-grouped-light.png) | ![Settings and Theme](documentation/07-settings-theme-light.png) |
 
@@ -62,69 +73,85 @@
 ```text
 LANDrop/
 ├── crates/
-│   ├── landrop-core/      # Pure Rust transfer, TLS, mDNS/UDP discovery, streaming & resume engine
+│   ├── landrop-core/      # Pure Rust transfer, TLS, mDNS/UDP discovery, parallel streaming & resume engine
 │   └── landrop-cli/       # Standalone terminal CLI (`landrop`)
-├── src-tauri/             # Tauri v2 backend (Windows desktop & Android mobile library target)
+├── src-tauri/             # Tauri v2 backend (Windows desktop & Android mobile library entry)
 ├── ui/                    # React + TypeScript + Vite Swiss Utility frontend
 ├── documentation/         # High-DPI showcase visuals and UI gallery
 ├── DESIGN.md              # Color tokens, typography, and design decisions
-└── Cargo.toml             # Rust workspace manifest
+└── Cargo.toml             # Rust workspace manifest and release profile
 ```
 
-### Quick Start
+### Quick Start & Building
 
-#### 1. Run CLI Transfers (Terminal to Terminal)
+#### 1. CLI Transfers (Terminal to Terminal)
 
 ```powershell
 # Terminal 1: start encrypted receiver
 cargo run --bin landrop -- receive --port 53317
 
-# Terminal 2: send files or folders directly (configurable parallel streams: 1..=16)
+# Terminal 2: send files or folders with configurable parallel streams (1..=16)
 cargo run --bin landrop -- send 127.0.0.1:53317 .\sample.bin --streams 8
 
 # Resume an interrupted transfer using its transfer ID
-cargo run --bin landrop -- send 127.0.0.1:53317 .\sample.bin --transfer-id <TRANSFER_ID>
+cargo run --bin landrop -- send 127.0.0.1:53317 .\sample.bin --transfer-id <TRANSFER_ID> --streams 8
 
-# Send instant text/clipboard message
+# Send instant text / clipboard message
 cargo run --bin landrop -- send-text 127.0.0.1:53317 "Meeting link: https://example.org"
 
 # Scan active LANDrop peers on local Wi-Fi
 cargo run --bin landrop -- peers
 ```
 
-#### 2. Run & Package Desktop / Android App (Tauri v2)
+#### 2. Desktop App (Windows `.exe` / NSIS Installer)
 
 ```powershell
 Set-Location ui
 npm.cmd install
-npm.cmd run build
+Set-Location ..
 
-# Run desktop app in development mode
-npx.cmd tauri dev
+# Development mode
+.\ui\node_modules\.bin\tauri.cmd dev
 
-# Build Windows installer (.exe / .msi)
-npx.cmd tauri build
-
-# Initialize and build Android APK (requires Android SDK/NDK + Rust Android targets)
-npx.cmd tauri android init
-npx.cmd tauri android build
+# Release Windows NSIS installer (bundles landrop-app.exe + WebView2Loader.dll)
+.\ui\node_modules\.bin\tauri.cmd build --bundles nsis
 ```
 
-#### 3. Run Automated Tests (Unit + Hardening Suite)
+> **MinGW (`x86_64-pc-windows-gnu`) build notes:**
+> - When compiling for Windows GNU, set `crate-type = ["rlib"]` in `src-tauri/Cargo.toml` during desktop builds to avoid the Windows PE DLL 65,535 export ordinal limit, then keep `["staticlib", "cdylib", "rlib"]` when building Android.
+> - If distributing the standalone portable `landrop-app.exe` outside the NSIS installer, keep `target/release/WebView2Loader.dll` in the same folder next to the `.exe` (the NSIS installer bundles it automatically).
+> - Allow local network access in Windows Defender Firewall on first launch so LAN devices can reach mDNS/UDP and TLS port `53317`.
+
+#### 3. Android App (`.apk`)
+
+Prerequisites: Android SDK + NDK, JDK 21, and Rust Android target (`rustup target add aarch64-linux-android`).
 
 ```powershell
-cargo test --workspace
+# Generate Android Gradle project (requires crate-type = ["staticlib", "cdylib", "rlib"] in src-tauri/Cargo.toml)
+.\ui\node_modules\.bin\tauri.cmd android init --ci
+
+# Build optimized ARM64 release APK
+.\ui\node_modules\.bin\tauri.cmd android build --apk --target aarch64 --ci
 ```
 
-The hardening suite (`crates/landrop-core/tests/hardening_tests.rs`) verifies:
-- Filename collision policies (`KeepBoth`, `Overwrite`, `Skip`)
+Before installing on a real Android device, enable Wi-Fi multicast permissions (`ACCESS_NETWORK_STATE`, `ACCESS_WIFI_STATE`, `CHANGE_WIFI_MULTICAST_STATE`) plus `WifiManager.MulticastLock` in `MainActivity.kt`, then zipalign and sign the unsigned release APK using Android SDK `zipalign` and `apksigner`.
+
+#### 4. Automated Test Suite (18 Tests)
+
+```powershell
+cargo test -p landrop-core -p landrop-cli
+```
+
+Covers 7 unit tests and 11 integration hardening tests (`crates/landrop-core/tests/hardening_tests.rs`):
+- Filename collision policies (`KeepBoth`, `Overwrite`, `Skip`) and path traversal rejection
 - Insufficient disk space rejection before data transfer starts
-- Abrupt connection drop at 80% followed by offset/range persistence and full resume to 100% with SHA-256 verification (both single-stream and multi-part 6-stream -> 10-stream resume)
-- Parallel 8-stream multi-part transfer of a 20 MB file and 10-stream concurrent queue transfer of 32 small files with per-file SHA-256 verification
-- On-the-fly nested folder streaming (including empty directories) without creating temporary `.zip` archives
-- 64-bit (`u64`) > 4 GB offset safety and multi-chunk streaming
-- Approval rejection, 30-second timeout, symmetric 6-digit SAS code matching, and TLS certificate pinning (anti-MITM)
-- AP Isolation QR/Room Code direct connection and instant text/URL transfer
+- Single-stream 80% disconnect -> offset persistence -> 100% resume + SHA-256 verification
+- Parallel 8-stream multi-part transfer of a 20 MB file + SHA-256 verification
+- Parallel 6-stream disconnect -> range persistence -> resume with 10 streams filling only missing byte gaps + SHA-256 verification
+- Parallel 10-stream file queue transfer of 32 nested small files + empty folders + per-file SHA-256 verification
+- On-the-fly folder streaming without temporary `.zip` files
+- 64-bit (`u64`) > 4 GB offset/range math and multi-chunk streaming
+- Approval rejection, 30s timeout, symmetric 6-digit SAS verification code, TLS fingerprint pinning (anti-MITM), and AP Isolation QR/Room Code + text/URL delivery
 
 ---
 
@@ -132,47 +159,63 @@ The hardening suite (`crates/landrop-core/tests/hardening_tests.rs`) verifies:
 
 ## Bahasa Indonesia
 
-**LANDrop** adalah aplikasi transfer file, folder, dan teks/clipboard berbasis jaringan lokal (**LAN-first**) menggunakan **Rust** dan **Tauri v2** untuk **Windows** dan **Android**, dilengkapi pula dengan aplikasi terminal CLI. Perangkat dalam satu Wi-Fi saling menemukan secara otomatis dan mengirim data terenkripsi **TLS 1.3 + HTTP/2** sepenuhnya offline tanpa melewati internet.
+**LANDrop** adalah aplikasi transfer file, folder, dan teks/clipboard berbasis jaringan lokal (**LAN-first**) menggunakan **Rust** dan **Tauri v2** untuk **Windows** dan **Android**, dilengkapi pula dengan aplikasi terminal CLI (`landrop`). Perangkat dalam satu Wi-Fi saling menemukan otomatis dan mengalirkan data terenkripsi **TLS 1.3 + HTTP/2** sepenuhnya offline tanpa menyentuh internet.
 
-### Empat Modul Inti
+### Fitur Lengkap & Empat Modul Inti
 
 1. **Discovery Engine (`crates/landrop-core/src/discovery.rs`, `identity.rs`)**
-   Mendeteksi perangkat yang sedang membuka LANDrop secara real-time memakai mDNS (`_dropapp._tcp.local.`) dan fallback UDP Multicast/Broadcast (`224.0.0.167:53318`). Tersedia jalur koneksi langsung (QR Code, `IP:Port`, dan Kode Ruang 6 karakter) untuk jaringan Wi-Fi kos, kampus, atau publik yang mengaktifkan AP Isolation.
+   - Penemuan perangkat real-time ganda memakai **mDNS (`_dropapp._tcp.local.`)** dan **UDP Multicast/Broadcast (`224.0.0.167:53318`)** lengkap dengan *heartbeat* 2,5 detik, sinyal `Goodbye` saat keluar, dan `WifiManager.MulticastLock` untuk Android.
+   - Pil status identitas langsung (nama perangkat, nama Wi-Fi / offline, 2 segmen akhir IP seperti `.1.18`) serta ikon OS.
+   - **Bypass AP Isolation**: Sambung langsung memakai **QR Code SVG offline**, **Kode Ruang 6 karakter** (merekonstruksi `IP:Port` lokal pada subnet `/16` yang sama tanpa server internet), alamat `IP:Port`, atau tautan `landrop://`.
 2. **Security & Handshake (`crates/landrop-core/src/security.rs`, `server.rs`)**
-   Menghasilkan sertifikat TLS ephemeral (ECDSA P-256 self-signed) di setiap sesi. Pengirim dan penerima menghitung kode verifikasi 6 digit yang identik dari fingerprint sertifikat kedua pihak serta transfer ID, disertai modal Terima/Tolak berbatas waktu 30 detik, pemeriksaan sisa kapasitas disk sebelum menerima, dan *certificate pinning* untuk mencegah MITM.
+   - Sertifikat ephemeral self-signed **ECDSA P-256** per sesi pada koneksi **TLS 1.3 + HTTP/2**.
+   - **Kode Verifikasi 6 Digit (SAS)** yang identik di layar pengirim dan penerima dari hash fingerprint kedua sertifikat + `transfer_id`, ditambah *certificate pinning* anti-MITM.
+   - **Modal Persetujuan 30 Detik** (Dialog Windows / Bottom Sheet Android) dengan accordion daftar file, **cek kapasitas disk otomatis** sebelum menerima (menonaktifkan tombol Terima & menolak dengan HTTP `507` jika penuh), serta proteksi ketat terhadap *path traversal*.
 3. **Chunked Streaming, Parallel Multi-Stream & Resume Engine (`crates/landrop-core/src/streaming.rs`, `client.rs`, `storage.rs`)**
-   Mengalirkan file langsung dari disk ke jaringan dalam potongan 64 KB sampai 1 MB tanpa memuat seluruh file ke RAM. Mendukung **Parallel Multi-Stream (`1x` sampai `16x` jalur)**: file `>= 16 MB` otomatis dipecah menjadi beberapa segmen paralel lewat koneksi TLS terpisah, sementara folder berisi banyak file kecil dikirim bersamaan lewat antrean paralel. Menggunakan offset 64-bit (`u64`) untuk file di atas 4 GB, verifikasi checksum SHA-256 penuh, penyimpanan rentang byte di `.landrop_resume` agar resume tetap akurat meski jumlah jalur diubah, serta kompresi deflate *on-the-fly* untuk folder tanpa file `.zip` sementara.
-4. **Antarmuka Swiss Utility & CLI (`src-tauri/`, `ui/`, `crates/landrop-cli/`)**
-   Antarmuka kontras tinggi dengan palet **Classic Paper** (mode terang) dan **Deep Obsidian OLED** (mode gelap), angka telemetri monospace `tabular-nums` (`MB/s`, ETA, IP singkat, kode 6 digit, SHA-256), kirim teks/clipboard dengan deteksi URL otomatis, riwayat transfer terkelompok, dan binary CLI `landrop`.
+   - Streaming potongan **64 KB sampai 1 MB** dengan memori konstan (tidak memuat seluruh file ke RAM) dan offset 64-bit (`u64`) aman untuk file di atas 4 GB.
+   - **Parallel Multi-Stream (`1x` sampai `16x` jalur)**:
+     - File besar (`>= 16 MB`) otomatis dipecah menjadi beberapa segmen byte paralel via koneksi TLS terpisah dan langsung ditulis ke offset masing-masing di file `.part` penerima.
+     - Folder berisi banyak file kecil dikirim bersamaan lewat antrean paralel (*Parallel File Queue*).
+   - **Folder On-the-Fly Tanpa `.zip` Sementara**: Mengirim struktur subfolder bersarang beserta folder kosong dengan kompresi deflate *on-the-fly* per chunk (melewati format terkompresi seperti `.mp4`, `.jpg`, `.zip`).
+   - **Resume Berbasis Rentang Byte & Verifikasi SHA-256**: Menyimpan rentang byte selesai di `.landrop_resume`. Saat Wi-Fi putus, panel beralih ke state Amber *Resume-First* dengan tombol **Lanjutkan** yang hanya mengirim celah byte yang hilang (tetap cocok meski jumlah jalur diubah), lalu memverifikasi checksum SHA-256 penuh sebelum disimpan.
+4. **AirDrop+, Antarmuka Swiss Utility & CLI (`src-tauri/`, `ui/`, `crates/landrop-cli/`)**
+   - Kirim teks/clipboard instan dengan tombol **Tempel dari Clipboard**, **Salin** 1-klik, dan **Buka Tautan** otomatis untuk URL.
+   - Drag-and-drop file ke kartu perangkat, resolusi bentrok nama file (**Simpan Keduanya** default aman, **Timpa**, **Lewati**), dan riwayat terkelompok (**Hari Ini**, **Kemarin**, **Lebih Lama**).
+   - Tema **Classic Paper (Mode Terang)** dan **Deep Obsidian OLED (Mode Gelap)** yang diatur langsung dari halaman **Pengaturan** (`Ikuti Sistem`, `Mode Terang`, `Mode Gelap`), angka telemetri `tabular-nums`, dan antarmuka responsif Windows & Android.
 
-Lihat galeri dokumentasi visual lengkap beserta penjelasan tiap layar di [documentation/README.md](documentation/README.md).
+Lihat galeri dokumentasi visual lengkap beserta penjelasan seluruh 14 gambar di [documentation/README.md](documentation/README.md).
 
-### Cara Menjalankan
+### Cara Menjalankan & Build
 
 ```powershell
-# 1. Jalankan pengujian otomatis (unit + skenario buruk Fase 4)
-cargo test --workspace
+# 1. Jalankan seluruh 18 tes otomatis (7 unit + 11 skenario buruk & paralel)
+cargo test -p landrop-core -p landrop-cli
 
 # 2. Jalankan CLI penerima & pengirim
 cargo run --bin landrop -- receive --port 53317
 cargo run --bin landrop -- send 127.0.0.1:53317 .\contoh.bin --streams 8
 
-# 3. Jalankan aplikasi desktop Tauri v2
-Set-Location ui
-npm.cmd install
-npx.cmd tauri dev
+# 3. Jalankan mode pengembangan desktop Tauri v2
+.\ui\node_modules\.bin\tauri.cmd dev
 
-# 4. Build installer Windows (.exe/.msi) atau APK Android
-npx.cmd tauri build
-npx.cmd tauri android init
-npx.cmd tauri android build
+# 4. Build installer Windows (.exe NSIS, otomatis menyertakan WebView2Loader.dll)
+.\ui\node_modules\.bin\tauri.cmd build --bundles nsis
+
+# 5. Inisialisasi & build Android ARM64 APK
+.\ui\node_modules\.bin\tauri.cmd android init --ci
+.\ui\node_modules\.bin\tauri.cmd android build --apk --target aarch64 --ci
 ```
+
+> **Catatan Build & Pemasangan**:
+> - Pada Windows toolchain MinGW (`x86_64-pc-windows-gnu`), gunakan `crate-type = ["rlib"]` di `src-tauri/Cargo.toml` saat build desktop agar tidak terbentur batas 65.535 simbol ekspor PE DLL, lalu gunakan `["staticlib", "cdylib", "rlib"]` saat build Android.
+> - Untuk menjalankan binary portabel `landrop-app.exe` di luar installer NSIS, pastikan `WebView2Loader.dll` selalu berada di folder yang sama dengan file `.exe`.
+> - Untuk pemasangan `.apk` di HP Android, lakukan `zipalign` dan tanda tangan (`apksigner`) terlebih dahulu pada file `-unsigned.apk` hasil build release.
 
 ### Filter Repositori GitHub (`.gitignore`)
 
-Agar repositori tetap ringan, bersih, dan aman:
+Agar repositori tetap bersih, ringan, dan aman:
 - **Dipush ke GitHub**: kode sumber Rust (`crates/`, `src-tauri/src/`, `src-tauri/capabilities/`, `src-tauri/icons/`, `tauri.conf.json`), kode frontend (`ui/src/`, `ui/index.html`, konfigurasi Vite/TS), lockfile (`Cargo.lock`, `ui/package-lock.json`), panduan desain (`DESIGN.md`), dan gambar dokumentasi (`documentation/`).
-- **Diabaikan (tidak dipush)**: hasil kompilasi besar (`target/`, `src-tauri/target/`, `ui/node_modules/`, `ui/dist/`, `src-tauri/gen/`), binary installer (`*.exe`, `*.msi`, `*.apk`, `*.aab`), file kredensial/key signing (`*.env`, `*.pem`, `*.key`, `*.keystore`, `*.jks`), serta state runtime lokal (`.landrop_resume/`, `*.part`, `settings.json`, `history.json`).
+- **Diabaikan (tidak dipush)**: hasil kompilasi besar (`target/`, `src-tauri/target/`, `ui/node_modules/`, `ui/dist/`, `src-tauri/gen/`, `dist-release/`), installer/binary (`*.exe`, `*.msi`, `*.apk`, `*.aab`), file sensitif/signing key (`.env*`, `*.pem`, `*.key`, `*.keystore`, `*.jks`), serta state runtime lokal (`.landrop_resume/`, `*.part`, `settings.json`, `history.json`).
 
 ## License
 

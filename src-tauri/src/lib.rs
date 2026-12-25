@@ -92,13 +92,19 @@ pub struct AppState {
 }
 
 impl AppState {
-    fn load_settings(path: &PathBuf) -> AppSettings {
+    fn load_settings(path: &PathBuf, fallback_save_dir: &PathBuf) -> AppSettings {
         if let Ok(bytes) = std::fs::read(path) {
-            if let Ok(s) = serde_json::from_slice::<AppSettings>(&bytes) {
+            if let Ok(mut s) = serde_json::from_slice::<AppSettings>(&bytes) {
+                if s.save_dir.trim().is_empty() {
+                    s.save_dir = fallback_save_dir.to_string_lossy().to_string();
+                }
                 return s;
             }
         }
-        AppSettings::default()
+        AppSettings {
+            save_dir: fallback_save_dir.to_string_lossy().to_string(),
+            ..AppSettings::default()
+        }
     }
 
     fn save_settings_disk(&self, settings: &AppSettings) -> Result<(), String> {
@@ -340,7 +346,7 @@ fn spawn_outgoing_transfer(
         fault_abort_after_bytes: None,
     };
 
-    tokio::spawn(async move {
+    tauri::async_runtime::spawn(async move {
         let res = send_paths(
             endpoint.clone(),
             sender_info,
@@ -576,11 +582,30 @@ pub fn run() {
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_clipboard_manager::init())
         .setup(|app| {
-            let config_dir = default_config_dir();
+            let config_dir = app
+                .path()
+                .app_local_data_dir()
+                .unwrap_or_else(|_| default_config_dir());
             let _ = std::fs::create_dir_all(&config_dir);
+
+            let fallback_save_dir = app
+                .path()
+                .download_dir()
+                .map(|d| d.join("LANDrop"))
+                .ok()
+                .filter(|d| std::fs::create_dir_all(d).is_ok())
+                .unwrap_or_else(|| {
+                    let local_dl = config_dir.join("Downloads");
+                    let _ = std::fs::create_dir_all(&local_dl);
+                    local_dl
+                });
+
             let settings_path = config_dir.join("settings.json");
             let history_path = config_dir.join("history.json");
-            let settings = AppState::load_settings(&settings_path);
+            let mut settings = AppState::load_settings(&settings_path, &fallback_save_dir);
+            if std::fs::create_dir_all(&settings.save_dir).is_err() {
+                settings.save_dir = fallback_save_dir.to_string_lossy().to_string();
+            }
             let history_store = Arc::new(HistoryStore::new(history_path.clone()));
 
             let local_ip = detect_local_ipv4().unwrap_or(Ipv4Addr::LOCALHOST);
@@ -627,7 +652,7 @@ pub fn run() {
             let save_dir = PathBuf::from(&settings.save_dir);
             let conflict_policy = settings.default_conflict_policy;
 
-            let server = tauri::async_runtime::block_on(async {
+            let (server, discovery) = tauri::async_runtime::block_on(async {
                 let primary = TransferServer::start(
                     local_info.clone(),
                     tls_identity.clone(),
@@ -642,8 +667,8 @@ pub fn run() {
                     approval_cb.clone(),
                 )
                 .await;
-                match primary {
-                    Ok(s) => Ok(s),
+                let server = match primary {
+                    Ok(s) => s,
                     Err(_) => {
                         // If default port 53317 is already occupied (e.g. second local instance),
                         // bind cleanly to an ephemeral port.
@@ -661,16 +686,18 @@ pub fn run() {
                             approval_cb,
                         )
                         .await
+                        .expect("Failed to start LANDrop TLS server")
                     }
-                }
-            })
-            .expect("Failed to start LANDrop TLS server");
+                };
 
-            let actual_port = server.local_addr.port();
-            let mut disc_info = server.local_info();
-            disc_info.room_code = encode_room_code(local_ip, actual_port);
-            let discovery = DiscoveryService::start(disc_info, None)
-                .expect("Failed to start LAN discovery service");
+                let actual_port = server.local_addr.port();
+                let mut disc_info = server.local_info();
+                disc_info.room_code = encode_room_code(local_ip, actual_port);
+                let discovery = DiscoveryService::start(disc_info, None)
+                    .expect("Failed to start LAN discovery service");
+
+                (server, discovery)
+            });
 
             // Forward discovery updates to WebView
             let mut rx_peers = discovery.subscribe();

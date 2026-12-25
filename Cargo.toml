@@ -42,3 +42,10 @@ directories = "5.0"
 qrcode = "0.14"
 clap = { version = "4.5", features = ["derive"] }
 urlencoding = "2.1"
+
+[profile.release]
+opt-level = "s"
+lto = "thin"
+codegen-units = 1
+strip = true
+
