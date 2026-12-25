@@ -16,6 +16,16 @@ pub const MIN_CHUNK_SIZE: usize = 64 * 1024; // 64 KiB
 pub const DEFAULT_CHUNK_SIZE: usize = 256 * 1024; // 256 KiB
 pub const MAX_CHUNK_SIZE: usize = 1024 * 1024; // 1 MiB
 
+pub const MIN_PARALLEL_STREAMS: usize = 1;
+pub const DEFAULT_PARALLEL_STREAMS: usize = 4;
+pub const MAX_PARALLEL_STREAMS: usize = 16;
+/// Files at or above this threshold (16 MiB) are split into parallel multi-part segments.
+pub const DEFAULT_SEGMENT_THRESHOLD_BYTES: u64 = 16 * 1024 * 1024;
+
+pub fn clamp_parallel_streams(streams: usize) -> usize {
+    streams.clamp(MIN_PARALLEL_STREAMS, MAX_PARALLEL_STREAMS)
+}
+
 /// Wire frame header size:
 /// - `uncompressed_len: u32` (BE)
 /// - `wire_len: u32` (BE)

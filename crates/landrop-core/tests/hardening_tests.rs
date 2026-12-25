@@ -562,3 +562,295 @@ async fn test_ap_isolation_fallback_qr_room_code_and_text_transfer() {
 
     server.shutdown();
 }
+
+#[tokio::test]
+async fn test_parallel_multipart_large_file_8_streams_and_sha256() {
+    let src_dir = tempdir().unwrap();
+    let dst_dir = tempdir().unwrap();
+
+    // 20 MiB deterministic payload (> 16 MiB default segment threshold)
+    let total_len: usize = 20 * 1024 * 1024;
+    let payload: Vec<u8> = (0..total_len)
+        .map(|i| ((i.wrapping_mul(131) ^ (i >> 9) ^ (i >> 17)) & 0xFF) as u8)
+        .collect();
+    let src_file = src_dir.path().join("video_20mb_multipart.bin");
+    std::fs::write(&src_file, &payload).unwrap();
+    let expected_sha = compute_file_sha256_streaming(&src_file, 256 * 1024)
+        .await
+        .unwrap();
+
+    let server = spawn_test_server(
+        "Penerima-MultiPart8",
+        dst_dir.path(),
+        ConflictPolicy::KeepBoth,
+        auto_accept_handler(ConflictPolicy::KeepBoth),
+        15,
+        None,
+    )
+    .await;
+
+    let endpoint = PeerEndpoint {
+        ip: "127.0.0.1".to_string(),
+        port: server.local_addr.port(),
+        expected_fingerprint: Some(server.tls_identity.fingerprint.clone()),
+        alias_hint: None,
+        os_hint: None,
+    };
+
+    let mut opts = SendOptions::default();
+    opts.parallel_streams = 8;
+    opts.chunk_size = Some(256 * 1024);
+
+    let report = send_paths(
+        endpoint,
+        make_sender_info("Pengirim-8Jalur"),
+        std::slice::from_ref(&src_file),
+        opts,
+        None,
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(report.parallel_streams, 8);
+    assert_eq!(report.total_bytes, total_len as u64);
+
+    let received = dst_dir.path().join("video_20mb_multipart.bin");
+    assert!(received.exists());
+    let actual_sha = compute_file_sha256_streaming(&received, 256 * 1024)
+        .await
+        .unwrap();
+    assert_eq!(actual_sha, expected_sha);
+
+    server.shutdown();
+}
+
+#[tokio::test]
+async fn test_parallel_multipart_disconnect_and_resume_with_different_stream_count() {
+    let src_dir = tempdir().unwrap();
+    let dst_dir = tempdir().unwrap();
+
+    // 12 MiB payload, split with 2 MiB threshold across 6 parallel streams
+    let total_len: usize = 12 * 1024 * 1024;
+    let payload: Vec<u8> = (0..total_len)
+        .map(|i| ((i.wrapping_mul(73) ^ (i >> 6)) & 0xFF) as u8)
+        .collect();
+    let src_file = src_dir.path().join("arsip_12mb_parallel.bin");
+    std::fs::write(&src_file, &payload).unwrap();
+    let expected_sha = compute_file_sha256_streaming(&src_file, 256 * 1024)
+        .await
+        .unwrap();
+
+    let server = spawn_test_server(
+        "Penerima-ParallelResume",
+        dst_dir.path(),
+        ConflictPolicy::KeepBoth,
+        auto_accept_handler(ConflictPolicy::KeepBoth),
+        15,
+        None,
+    )
+    .await;
+
+    let endpoint = PeerEndpoint {
+        ip: "127.0.0.1".to_string(),
+        port: server.local_addr.port(),
+        expected_fingerprint: Some(server.tls_identity.fingerprint.clone()),
+        alias_hint: None,
+        os_hint: None,
+    };
+
+    let sender = make_sender_info("Pengirim-ParallelResume");
+    let transfer_id = "tx-parallel-multipart-resume".to_string();
+
+    // Attempt 1: 6 parallel streams cut at ~7 MiB across all concurrent lanes
+    let mut opts_cut = SendOptions::default();
+    opts_cut.transfer_id = Some(transfer_id.clone());
+    opts_cut.parallel_streams = 6;
+    opts_cut.segment_threshold_bytes = 2 * 1024 * 1024;
+    opts_cut.chunk_size = Some(128 * 1024);
+    opts_cut.auto_reconnect_attempts = 0;
+    opts_cut.fault_abort_after_bytes = Some(7 * 1024 * 1024);
+
+    let err = send_paths(
+        endpoint.clone(),
+        sender.clone(),
+        std::slice::from_ref(&src_file),
+        opts_cut,
+        None,
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(err, LandropError::Interrupted { resumable: true, .. }));
+
+    tokio::time::sleep(std::time::Duration::from_millis(180)).await;
+
+    let resume_state = query_resume_state(&endpoint, &transfer_id)
+        .await
+        .unwrap()
+        .expect("Parallel resume checkpoint must exist on receiver");
+    let fstatus = resume_state.files.values().next().unwrap();
+    assert!(!fstatus.completed);
+    assert!(!fstatus.completed_ranges.is_empty());
+    assert!(
+        fstatus.bytes_received > 0 && fstatus.bytes_received < total_len as u64,
+        "Expected partial parallel progress, got {}",
+        fstatus.bytes_received
+    );
+
+    // Attempt 2: Resume the exact missing gaps using 10 parallel streams!
+    let mut opts_resume = SendOptions::default();
+    opts_resume.transfer_id = Some(transfer_id.clone());
+    opts_resume.parallel_streams = 10;
+    opts_resume.segment_threshold_bytes = 2 * 1024 * 1024;
+    opts_resume.chunk_size = Some(128 * 1024);
+
+    let report = send_paths(
+        endpoint,
+        sender,
+        std::slice::from_ref(&src_file),
+        opts_resume,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(report.parallel_streams, 10);
+
+    let received = dst_dir.path().join("arsip_12mb_parallel.bin");
+    let actual_sha = compute_file_sha256_streaming(&received, 256 * 1024)
+        .await
+        .unwrap();
+    assert_eq!(actual_sha, expected_sha);
+
+    let store = ResumeStore::new(dst_dir.path());
+    assert!(store.load(&transfer_id).is_none());
+
+    server.shutdown();
+}
+
+#[tokio::test]
+async fn test_parallel_file_queue_many_small_files_10_streams() {
+    let src_dir = tempdir().unwrap();
+    let dst_dir = tempdir().unwrap();
+
+    let batch_root = src_dir.path().join("Galeri-32-File");
+    std::fs::create_dir_all(batch_root.join("kosong")).unwrap();
+
+    let mut expected_hashes = Vec::new();
+    for idx in 0..32usize {
+        let sub = batch_root.join(format!("grup_{}", idx % 4));
+        std::fs::create_dir_all(&sub).unwrap();
+        let fname = format!("foto_{:03}.bin", idx);
+        let p = sub.join(&fname);
+        let len = 48 * 1024 + (idx * 3191);
+        let bytes: Vec<u8> = (0..len)
+            .map(|b| ((b.wrapping_add(idx * 19)).wrapping_mul(29) & 0xFF) as u8)
+            .collect();
+        std::fs::write(&p, &bytes).unwrap();
+        let sha = compute_file_sha256_streaming(&p, 64 * 1024).await.unwrap();
+        expected_hashes.push((format!("Galeri-32-File/grup_{}/{}", idx % 4, fname), sha));
+    }
+
+    let server = spawn_test_server(
+        "Penerima-Queue10",
+        dst_dir.path(),
+        ConflictPolicy::KeepBoth,
+        auto_accept_handler(ConflictPolicy::KeepBoth),
+        15,
+        None,
+    )
+    .await;
+
+    let endpoint = PeerEndpoint {
+        ip: "127.0.0.1".to_string(),
+        port: server.local_addr.port(),
+        expected_fingerprint: Some(server.tls_identity.fingerprint.clone()),
+        alias_hint: None,
+        os_hint: None,
+    };
+
+    let mut opts = SendOptions::default();
+    opts.parallel_streams = 10;
+
+    let report = send_paths(
+        endpoint,
+        make_sender_info("Pengirim-Queue10"),
+        std::slice::from_ref(&batch_root),
+        opts,
+        None,
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(report.file_count, 32);
+    assert_eq!(report.parallel_streams, 10);
+    assert!(dst_dir.path().join("Galeri-32-File/kosong").is_dir());
+
+    for (rel, exp_sha) in expected_hashes {
+        let dst_path = dst_dir.path().join(&rel);
+        assert!(dst_path.exists(), "Missing {}", rel);
+        let actual = compute_file_sha256_streaming(&dst_path, 64 * 1024)
+            .await
+            .unwrap();
+        assert_eq!(actual, exp_sha, "SHA mismatch on {}", rel);
+    }
+
+    server.shutdown();
+}
+
+#[test]
+fn test_range_math_merge_missing_and_split_over_4gb() {
+    use landrop_core::{
+        covered_bytes, is_fully_covered, merge_ranges, missing_ranges, split_ranges_into_segments,
+        CompletedRange,
+    };
+
+    let five_gib: u64 = 5 * 1024 * 1024 * 1024;
+    let ranges = vec![
+        CompletedRange {
+            start: 2 * 1024 * 1024 * 1024,
+            end: 3 * 1024 * 1024 * 1024,
+        },
+        CompletedRange {
+            start: 0,
+            end: 1024 * 1024 * 1024,
+        },
+        CompletedRange {
+            start: 512 * 1024 * 1024,
+            end: 1536 * 1024 * 1024,
+        },
+    ];
+    let merged = merge_ranges(ranges);
+    assert_eq!(merged.len(), 2);
+    assert_eq!(merged[0], CompletedRange { start: 0, end: 1536 * 1024 * 1024 });
+    assert_eq!(
+        merged[1],
+        CompletedRange {
+            start: 2 * 1024 * 1024 * 1024,
+            end: 3 * 1024 * 1024 * 1024
+        }
+    );
+    assert_eq!(covered_bytes(&merged), 2560 * 1024 * 1024);
+    assert!(!is_fully_covered(&merged, five_gib));
+
+    let missing = missing_ranges(five_gib, &merged);
+    assert_eq!(missing.len(), 2);
+    assert_eq!(
+        missing[0],
+        CompletedRange {
+            start: 1536 * 1024 * 1024,
+            end: 2 * 1024 * 1024 * 1024
+        }
+    );
+    assert_eq!(
+        missing[1],
+        CompletedRange {
+            start: 3 * 1024 * 1024 * 1024,
+            end: five_gib
+        }
+    );
+
+    let segs = split_ranges_into_segments(&missing, 8, 256 * 1024);
+    assert!(segs.len() >= 4 && segs.len() <= 10);
+    let mut combined = merged;
+    combined.extend(segs);
+    assert!(is_fully_covered(&combined, five_gib));
+}

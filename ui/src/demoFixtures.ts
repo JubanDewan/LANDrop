@@ -196,6 +196,7 @@ export function buildDemoScene(sceneName: string): DemoSceneState {
     resumable: true,
     save_dir: null,
     on_the_fly_folder: true,
+    parallel_streams: 4,
   };
 
   const completedVerifiedTx: TransferProgressEvent = {
@@ -413,6 +414,7 @@ export function buildDemoScene(sceneName: string): DemoSceneState {
         save_dir: "C:\\Users\\User\\Downloads\\LANDrop",
         default_conflict_policy: "keep_both",
         chunk_size_kb: 256,
+        parallel_streams: 4,
         port: 53317,
       },
       active_transfers: activeTransfers,

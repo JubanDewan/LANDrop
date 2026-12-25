@@ -1,10 +1,11 @@
 use crate::error::{LandropError, Result};
 use crate::identity::DeviceOs;
 use crate::protocol::{
-    extract_urls, ConflictPolicy, DeviceInfo, FileProgressSnapshot, HistoryEntry,
-    IncomingOfferEvent, OfferDecision, ReceivedTextEvent, ResumeFileStatus, ResumeStateResponse,
-    TextTransferRequest, TextTransferResponse, TransferDirection, TransferKind, TransferOffer,
-    TransferPhase, TransferProgressEvent, VerifyFileRequest, VerifyFileResponse,
+    covered_bytes, extract_urls, is_fully_covered, merge_ranges, CompletedRange, ConflictPolicy,
+    DeviceInfo, FileProgressSnapshot, HistoryEntry, IncomingOfferEvent, OfferDecision,
+    ReceivedTextEvent, ResumeFileStatus, ResumeStateResponse, TextTransferRequest,
+    TextTransferResponse, TransferDirection, TransferKind, TransferOffer, TransferPhase,
+    TransferProgressEvent, VerifyFileRequest, VerifyFileResponse,
 };
 use crate::security::{compute_verification_code, EphemeralTlsIdentity};
 use crate::storage::{
@@ -24,7 +25,7 @@ use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use hyper_util::server::conn::auto;
 use sha2::Digest;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, RwLock};
@@ -92,7 +93,12 @@ struct ActiveReceiveSession {
     per_file_policy: HashMap<String, ConflictPolicy>,
     cancel: CancellationToken,
     file_progress: HashMap<String, FileProgressSnapshot>,
+    completed_ranges: HashMap<String, Vec<CompletedRange>>,
+    preallocated_files: HashSet<String>,
     computed_hashes: HashMap<String, String>,
+    checkpoint: ResumeTransferCheckpoint,
+    active_upload_streams: usize,
+    peak_parallel_streams: usize,
     completed_files: usize,
     total_regular_files: usize,
     speed: SpeedTracker,
@@ -275,7 +281,10 @@ impl TransferServer {
             (Method::POST, p) if p.starts_with("/v1/cancel/") => {
                 let sid = p.trim_start_matches("/v1/cancel/");
                 self.cancel_session_internal(sid).await;
-                Ok(json_response(StatusCode::OK, &serde_json::json!({ "cancelled": true })))
+                Ok(json_response(
+                    StatusCode::OK,
+                    &serde_json::json!({ "cancelled": true }),
+                ))
             }
             _ => Ok(json_response(
                 StatusCode::NOT_FOUND,
@@ -297,10 +306,7 @@ impl TransferServer {
                     LandropError::Cancelled => StatusCode::GONE,
                     _ => StatusCode::INTERNAL_SERVER_ERROR,
                 };
-                json_response(
-                    status,
-                    &serde_json::json!({ "error": e.to_string() }),
-                )
+                json_response(status, &serde_json::json!({ "error": e.to_string() }))
             }
         }
     }
@@ -334,9 +340,10 @@ impl TransferServer {
         let resume_store = ResumeStore::new(&save_dir);
         let existing_checkpoint = resume_store.load(&offer.transfer_id);
 
-        // Compute remaining bytes needed (accounting for already-received resume bytes).
+        // Compute remaining bytes needed (accounting for already-received ranges/offsets).
         let mut already_received: u64 = 0;
         let mut resume_offsets: HashMap<String, u64> = HashMap::new();
+        let mut resume_ranges: HashMap<String, Vec<CompletedRange>> = HashMap::new();
         let mut is_valid_resume = false;
 
         if let Some(cp) = &existing_checkpoint {
@@ -345,9 +352,31 @@ impl TransferServer {
                 for (fid, fcp) in &cp.files {
                     if fcp.completed {
                         resume_offsets.insert(fid.clone(), fcp.total_size);
+                        if fcp.total_size > 0 {
+                            resume_ranges.insert(
+                                fid.clone(),
+                                vec![CompletedRange {
+                                    start: 0,
+                                    end: fcp.total_size,
+                                }],
+                            );
+                        }
                         already_received = already_received.saturating_add(fcp.total_size);
+                    } else if !fcp.completed_ranges.is_empty() {
+                        let merged = merge_ranges(fcp.completed_ranges.clone());
+                        let cov = covered_bytes(&merged);
+                        resume_offsets.insert(fid.clone(), cov);
+                        resume_ranges.insert(fid.clone(), merged);
+                        already_received = already_received.saturating_add(cov);
                     } else if fcp.bytes_received > 0 {
                         resume_offsets.insert(fid.clone(), fcp.bytes_received);
+                        resume_ranges.insert(
+                            fid.clone(),
+                            vec![CompletedRange {
+                                start: 0,
+                                end: fcp.bytes_received,
+                            }],
+                        );
                         already_received = already_received.saturating_add(fcp.bytes_received);
                     }
                 }
@@ -397,6 +426,7 @@ impl TransferServer {
                         conflict_policy: ConflictPolicy::KeepBoth,
                         per_file_policy: HashMap::new(),
                         resume_offsets: HashMap::new(),
+                        resume_ranges: HashMap::new(),
                         reject_reason: Some(format!(
                             "Permintaan kedaluwarsa setelah {} detik",
                             timeout_secs
@@ -416,6 +446,7 @@ impl TransferServer {
                 conflict_policy: decision.conflict_policy,
                 per_file_policy: decision.per_file_policy,
                 resume_offsets: HashMap::new(),
+                resume_ranges: HashMap::new(),
                 reject_reason: decision
                     .reject_reason
                     .or_else(|| Some("Transfer ditolak penerima".to_string())),
@@ -433,6 +464,7 @@ impl TransferServer {
                 conflict_policy: decision.conflict_policy,
                 per_file_policy: HashMap::new(),
                 resume_offsets: HashMap::new(),
+                resume_ranges: HashMap::new(),
                 reject_reason: Some(format!(
                     "Ruang penyimpanan tidak cukup: tersisa {} byte, dibutuhkan {} byte",
                     available_disk_bytes, remaining_required
@@ -457,6 +489,7 @@ impl TransferServer {
             .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
 
         let mut file_progress = HashMap::new();
+        let mut completed_ranges_map = HashMap::new();
         let mut checkpoint_files = HashMap::new();
         let mut completed_files = 0usize;
         let mut total_regular_files = 0usize;
@@ -471,8 +504,20 @@ impl TransferServer {
                 .filter(|_| is_valid_resume)
                 .and_then(|cp| cp.files.get(&item.id));
 
-            let bytes_received = prev_cp.map(|c| c.bytes_received).unwrap_or(0);
             let completed = prev_cp.map(|c| c.completed).unwrap_or(false);
+            let ranges = if completed && item.size > 0 {
+                vec![CompletedRange {
+                    start: 0,
+                    end: item.size,
+                }]
+            } else {
+                resume_ranges.get(&item.id).cloned().unwrap_or_default()
+            };
+            let bytes_received = if completed {
+                item.size
+            } else {
+                covered_bytes(&ranges)
+            };
             let final_sha = prev_cp.and_then(|c| c.final_sha256.clone());
             let saved_path = prev_cp.and_then(|c| c.saved_path.clone());
 
@@ -486,13 +531,15 @@ impl TransferServer {
                     file_id: item.id.clone(),
                     relative_path: item.relative_path.clone(),
                     size: item.size,
-                    bytes_transferred: if completed { item.size } else { bytes_received },
+                    bytes_transferred: bytes_received,
                     sha256_verified: completed,
                     sha256: final_sha.clone(),
                     skipped: false,
                     saved_path: saved_path.clone(),
                 },
             );
+
+            completed_ranges_map.insert(item.id.clone(), ranges.clone());
 
             checkpoint_files.insert(
                 item.id.clone(),
@@ -501,6 +548,7 @@ impl TransferServer {
                     relative_path: item.relative_path.clone(),
                     total_size: item.size,
                     bytes_received,
+                    completed_ranges: ranges,
                     completed,
                     final_sha256: final_sha,
                     saved_path,
@@ -525,7 +573,12 @@ impl TransferServer {
             per_file_policy: decision.per_file_policy.clone(),
             cancel: CancellationToken::new(),
             file_progress,
+            completed_ranges: completed_ranges_map,
+            preallocated_files: HashSet::new(),
             computed_hashes: HashMap::new(),
+            checkpoint: cp,
+            active_upload_streams: 0,
+            peak_parallel_streams: 1,
             completed_files,
             total_regular_files,
             speed: SpeedTracker::new(),
@@ -563,6 +616,7 @@ impl TransferServer {
             conflict_policy: decision.conflict_policy,
             per_file_policy: decision.per_file_policy,
             resume_offsets,
+            resume_ranges,
             reject_reason: None,
             available_disk_bytes: Some(available_disk_bytes),
         };
@@ -587,6 +641,7 @@ impl TransferServer {
                     ResumeFileStatus {
                         file_id: v.file_id,
                         bytes_received: v.bytes_received,
+                        completed_ranges: v.completed_ranges,
                         completed: v.completed,
                         final_sha256: v.final_sha256,
                     },
@@ -620,6 +675,21 @@ impl TransferServer {
             .and_then(|s| s.parse::<u64>().ok())
             .unwrap_or(0);
 
+        let segment_len_hdr: Option<u64> = req
+            .headers()
+            .get("x-landrop-length")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.parse::<u64>().ok());
+
+        let streams_hint: usize = req
+            .headers()
+            .get("x-landrop-streams")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(1);
+
+        let is_segmented = segment_len_hdr.is_some();
+
         let (transfer_id, item, cancel, policy) = {
             let sess = session.lock().await;
             let item = sess
@@ -642,6 +712,17 @@ impl TransferServer {
             )
         };
 
+        let seg_len = segment_len_hdr.unwrap_or_else(|| item.size.saturating_sub(offset));
+        let seg_end = offset
+            .checked_add(seg_len)
+            .ok_or_else(|| LandropError::Protocol("Segment offset+length overflow".to_string()))?;
+        if offset > item.size || seg_end > item.size {
+            return Err(LandropError::Protocol(format!(
+                "Segment [{}, {}) out of bounds for file size {}",
+                offset, seg_end, item.size
+            )));
+        }
+
         let save_dir = self.save_dir();
         let rel_path = sanitize_relative_path(&item.relative_path)?;
         let target_path = save_dir.join(&rel_path);
@@ -663,6 +744,15 @@ impl TransferServer {
                 fp.bytes_transferred = item.size;
                 fp.sha256_verified = true;
             }
+            if item.size > 0 {
+                sess.completed_ranges.insert(
+                    file_id.to_string(),
+                    vec![CompletedRange {
+                        start: 0,
+                        end: item.size,
+                    }],
+                );
+            }
             return Ok(json_response(
                 StatusCode::OK,
                 &serde_json::json!({ "skipped": true, "bytes_received": item.size }),
@@ -675,94 +765,151 @@ impl TransferServer {
             std::fs::create_dir_all(parent)?;
         }
 
-        // Validate offset against existing `.part` file on disk.
-        let existing_len = std::fs::metadata(&part_path).map(|m| m.len()).unwrap_or(0);
-        if offset > existing_len {
-            return Err(LandropError::Protocol(format!(
-                "Requested resume offset {} exceeds on-disk bytes {}",
-                offset, existing_len
-            )));
+        // Preallocate `.part` once under session lock so concurrent segments never truncate
+        // each other's byte ranges on Windows or POSIX filesystems.
+        {
+            let mut sess = session.lock().await;
+            sess.active_upload_streams += 1;
+            sess.peak_parallel_streams = sess
+                .peak_parallel_streams
+                .max(sess.active_upload_streams)
+                .max(streams_hint);
+
+            if !sess.preallocated_files.contains(file_id) {
+                let existing_len = std::fs::metadata(&part_path).map(|m| m.len()).unwrap_or(0);
+                if !is_segmented && offset > existing_len {
+                    sess.active_upload_streams = sess.active_upload_streams.saturating_sub(1);
+                    return Err(LandropError::Protocol(format!(
+                        "Requested resume offset {} exceeds on-disk bytes {}",
+                        offset, existing_len
+                    )));
+                }
+                let f = std::fs::OpenOptions::new()
+                    .create(true)
+                    .write(true)
+                    .open(&part_path)?;
+                if is_segmented {
+                    if existing_len < item.size {
+                        f.set_len(item.size)?;
+                    }
+                } else {
+                    f.set_len(offset)?;
+                }
+                sess.preallocated_files.insert(file_id.to_string());
+            }
         }
 
-        // Stream existing prefix into SHA-256 hasher (zero full-file RAM buffering!).
-        let mut hasher = if offset > 0 {
-            hash_file_prefix_streaming(&part_path, offset, DEFAULT_CHUNK_SIZE).await?
+        // Fast-path linear SHA-256 only when doing a single unsegmented stream covering up to EOF.
+        let mut linear_hasher = if !is_segmented && seg_end == item.size {
+            let h = if offset > 0 {
+                hash_file_prefix_streaming(&part_path, offset, DEFAULT_CHUNK_SIZE).await?
+            } else {
+                sha2::Sha256::new()
+            };
+            Some(h)
         } else {
-            sha2::Sha256::new()
+            None
         };
 
+        // Each stream opens its own file handle and writes strictly inside [offset, seg_end).
         let mut file = tokio::fs::OpenOptions::new()
-            .create(true)
-            .read(true)
             .write(true)
             .open(&part_path)
             .await?;
-        file.set_len(offset).await?;
         file.seek(std::io::SeekFrom::Start(offset)).await?;
 
-        let mut bytes_received = offset;
-        let mut last_checkpoint_bytes = offset;
+        let mut cursor = offset;
+        let mut flushed_start = offset;
         let mut decoder = ChunkFrameDecoder::new();
         let mut body = req.into_body();
         let mut stream_interrupted: Option<String> = None;
+        let mut aborted_cancelled = false;
+        let mut protocol_err: Option<LandropError> = None;
 
         while let Some(frame_res) = body.frame().await {
             if cancel.is_cancelled() {
-                drop(file);
-                return Err(LandropError::Cancelled);
+                aborted_cancelled = true;
+                break;
             }
             match frame_res {
                 Ok(frame) => {
                     if let Ok(data) = frame.into_data() {
                         decoder.push_bytes(&data);
-                        while let Some(raw_chunk) = decoder.next_frame()? {
-                            if bytes_received.saturating_add(raw_chunk.len() as u64) > item.size {
-                                return Err(LandropError::Protocol(format!(
-                                    "Received more bytes than declared size ({} > {})",
-                                    bytes_received + raw_chunk.len() as u64,
-                                    item.size
-                                )));
-                            }
-                            hasher.update(&raw_chunk);
-                            file.write_all(&raw_chunk).await?;
-                            bytes_received += raw_chunk.len() as u64;
+                        loop {
+                            match decoder.next_frame() {
+                                Ok(Some(raw_chunk)) => {
+                                    let next_cursor = cursor.saturating_add(raw_chunk.len() as u64);
+                                    if next_cursor > seg_end {
+                                        protocol_err = Some(LandropError::Protocol(format!(
+                                            "Received bytes past segment boundary ({} > {})",
+                                            next_cursor, seg_end
+                                        )));
+                                        break;
+                                    }
+                                    if let Some(h) = &mut linear_hasher {
+                                        h.update(&raw_chunk);
+                                    }
+                                    file.write_all(&raw_chunk).await?;
+                                    cursor = next_cursor;
 
-                            if bytes_received - last_checkpoint_bytes >= 1024 * 1024 {
-                                file.flush().await?;
-                                self.update_checkpoint_offset(
-                                    &resume_store,
-                                    &transfer_id,
-                                    file_id,
-                                    bytes_received,
-                                    false,
-                                    None,
-                                    None,
-                                );
-                                last_checkpoint_bytes = bytes_received;
+                                    if cursor - flushed_start >= 1024 * 1024 {
+                                        file.flush().await?;
+                                        let mut sess = session.lock().await;
+                                        self.record_range_locked(
+                                            &mut sess,
+                                            &resume_store,
+                                            file_id,
+                                            flushed_start,
+                                            cursor,
+                                            true,
+                                        );
+                                        flushed_start = cursor;
+                                        if sess.last_emit.elapsed() >= Duration::from_millis(90)
+                                            || cursor == seg_end
+                                        {
+                                            sess.last_emit = Instant::now();
+                                            self.emit_session_progress(
+                                                &sess,
+                                                TransferPhase::Transferring,
+                                                Some(item.file_name.clone()),
+                                                None,
+                                                true,
+                                            );
+                                        }
+                                    } else {
+                                        let mut sess = session.lock().await;
+                                        self.record_range_locked(
+                                            &mut sess,
+                                            &resume_store,
+                                            file_id,
+                                            flushed_start,
+                                            cursor,
+                                            false,
+                                        );
+                                        flushed_start = cursor;
+                                        if sess.last_emit.elapsed() >= Duration::from_millis(90)
+                                            || cursor == seg_end
+                                        {
+                                            sess.last_emit = Instant::now();
+                                            self.emit_session_progress(
+                                                &sess,
+                                                TransferPhase::Transferring,
+                                                Some(item.file_name.clone()),
+                                                None,
+                                                true,
+                                            );
+                                        }
+                                    }
+                                }
+                                Ok(None) => break,
+                                Err(e) => {
+                                    protocol_err = Some(e);
+                                    break;
+                                }
                             }
-
-                            let mut sess = session.lock().await;
-                            if let Some(fp) = sess.file_progress.get_mut(file_id) {
-                                fp.bytes_transferred = bytes_received;
-                            }
-                            let total_done: u64 = sess
-                                .file_progress
-                                .values()
-                                .map(|f| f.bytes_transferred)
-                                .sum();
-                            sess.speed.record(total_done);
-                            if sess.last_emit.elapsed() >= Duration::from_millis(90)
-                                || bytes_received == item.size
-                            {
-                                sess.last_emit = Instant::now();
-                                self.emit_session_progress(
-                                    &sess,
-                                    TransferPhase::Transferring,
-                                    Some(item.file_name.clone()),
-                                    None,
-                                    true,
-                                );
-                            }
+                        }
+                        if protocol_err.is_some() {
+                            break;
                         }
                     }
                 }
@@ -773,51 +920,67 @@ impl TransferServer {
             }
         }
 
-        file.flush().await?;
+        let _ = file.flush().await;
         drop(file);
 
-        // Persist exact flushed offset on disk for deterministic resume.
-        self.update_checkpoint_offset(
-            &resume_store,
-            &transfer_id,
-            file_id,
-            bytes_received,
-            false,
-            None,
-            None,
-        );
-
-        if bytes_received < item.size || stream_interrupted.is_some() || decoder.has_trailing_bytes()
-        {
-            let reason = stream_interrupted
-                .unwrap_or_else(|| "Koneksi terputus sebelum file selesai".to_string());
-            let sess = session.lock().await;
-            self.emit_session_progress(
-                &sess,
-                TransferPhase::PausedDisconnected,
-                Some(item.file_name.clone()),
-                Some(reason.clone()),
+        // Atomically persist flushed byte range and release active stream slot.
+        let (total_file_bytes, remaining_active) = {
+            let mut sess = session.lock().await;
+            sess.active_upload_streams = sess.active_upload_streams.saturating_sub(1);
+            let total = self.record_range_locked(
+                &mut sess,
+                &resume_store,
+                file_id,
+                flushed_start,
+                cursor,
                 true,
             );
+            (total, sess.active_upload_streams)
+        };
+
+        if aborted_cancelled {
+            return Err(LandropError::Cancelled);
+        }
+        if let Some(err) = protocol_err {
+            return Err(err);
+        }
+
+        if cursor < seg_end || stream_interrupted.is_some() || decoder.has_trailing_bytes() {
+            let reason = stream_interrupted
+                .unwrap_or_else(|| "Koneksi terputus sebelum segmen selesai".to_string());
+            if remaining_active == 0 {
+                let sess = session.lock().await;
+                self.emit_session_progress(
+                    &sess,
+                    TransferPhase::PausedDisconnected,
+                    Some(item.file_name.clone()),
+                    Some(reason.clone()),
+                    true,
+                );
+            }
             return Err(LandropError::Interrupted {
-                offset: bytes_received,
+                offset: total_file_bytes,
                 resumable: true,
                 reason,
             });
         }
 
-        let computed_hex = hex::encode(hasher.finalize());
-        {
-            let mut sess = session.lock().await;
-            sess.computed_hashes
-                .insert(file_id.to_string(), computed_hex.clone());
+        if let Some(hasher) = linear_hasher {
+            if cursor == item.size {
+                let computed_hex = hex::encode(hasher.finalize());
+                let mut sess = session.lock().await;
+                sess.computed_hashes
+                    .insert(file_id.to_string(), computed_hex);
+            }
         }
 
         Ok(json_response(
             StatusCode::OK,
             &serde_json::json!({
-                "bytes_received": bytes_received,
-                "ready_to_verify": true
+                "segment_start": offset,
+                "segment_end": cursor,
+                "bytes_received": total_file_bytes,
+                "ready_to_verify": total_file_bytes == item.size
             }),
         ))
     }
@@ -841,7 +1004,7 @@ impl TransferServer {
         }
         .ok_or_else(|| LandropError::Protocol(format!("Unknown session {}", session_id)))?;
 
-        let (transfer_id, item, policy, cached_hash, was_skipped) = {
+        let (transfer_id, item, policy, cached_hash, was_skipped, ranges_complete) = {
             let sess = session.lock().await;
             let item = sess
                 .offer
@@ -861,6 +1024,11 @@ impl TransferServer {
                 .get(file_id)
                 .map(|f| f.skipped)
                 .unwrap_or(false);
+            let complete = sess
+                .completed_ranges
+                .get(file_id)
+                .map(|r| is_fully_covered(r, item.size))
+                .unwrap_or(item.size == 0);
             self.emit_session_progress(
                 &sess,
                 TransferPhase::VerifyingSha256,
@@ -874,6 +1042,7 @@ impl TransferServer {
                 policy,
                 cached,
                 skipped,
+                complete,
             )
         };
 
@@ -899,6 +1068,13 @@ impl TransferServer {
                     saved_path: desired_target.to_string_lossy().to_string(),
                 },
             ));
+        }
+
+        if !ranges_complete {
+            return Err(LandropError::Protocol(format!(
+                "Segmen file '{}' belum lengkap sebelum verifikasi SHA-256",
+                item.file_name
+            )));
         }
 
         let part_path = resume_store.part_file_path(&transfer_id, file_id);
@@ -938,15 +1114,6 @@ impl TransferServer {
         }
 
         let saved_str = final_path.to_string_lossy().to_string();
-        self.update_checkpoint_offset(
-            &resume_store,
-            &transfer_id,
-            file_id,
-            item.size,
-            true,
-            Some(actual_sha256.clone()),
-            Some(saved_str.clone()),
-        );
 
         let mut sess = session.lock().await;
         if let Some(fp) = sess.file_progress.get_mut(file_id) {
@@ -955,6 +1122,21 @@ impl TransferServer {
             fp.sha256 = Some(actual_sha256.clone());
             fp.saved_path = Some(saved_str.clone());
         }
+        if let Some(fcp) = sess.checkpoint.files.get_mut(file_id) {
+            fcp.bytes_received = item.size;
+            fcp.completed = true;
+            fcp.final_sha256 = Some(actual_sha256.clone());
+            fcp.saved_path = Some(saved_str.clone());
+            if item.size > 0 {
+                fcp.completed_ranges = vec![CompletedRange {
+                    start: 0,
+                    end: item.size,
+                }];
+            }
+        }
+        sess.checkpoint.updated_at_ms = now_ms();
+        let _ = resume_store.save(&sess.checkpoint);
+
         sess.completed_files += 1;
         let all_done = sess.completed_files >= sess.total_regular_files;
 
@@ -1055,30 +1237,47 @@ impl TransferServer {
         }
     }
 
-    fn update_checkpoint_offset(
+    /// Merges `[start, end)` into `sess.completed_ranges[file_id]`, updates speed tracker,
+    /// and optionally persists `checkpoint.json` atomically while holding the session lock.
+    fn record_range_locked(
         &self,
+        sess: &mut ActiveReceiveSession,
         store: &ResumeStore,
-        transfer_id: &str,
         file_id: &str,
-        bytes_received: u64,
-        completed: bool,
-        final_sha256: Option<String>,
-        saved_path: Option<String>,
-    ) {
-        if let Some(mut cp) = store.load(transfer_id) {
-            if let Some(f) = cp.files.get_mut(file_id) {
-                f.bytes_received = bytes_received;
-                f.completed = completed;
-                if final_sha256.is_some() {
-                    f.final_sha256 = final_sha256;
-                }
-                if saved_path.is_some() {
-                    f.saved_path = saved_path;
-                }
-            }
-            cp.updated_at_ms = now_ms();
-            let _ = store.save(&cp);
+        start: u64,
+        end: u64,
+        persist_disk: bool,
+    ) -> u64 {
+        let entry = sess
+            .completed_ranges
+            .entry(file_id.to_string())
+            .or_default();
+        if end > start {
+            entry.push(CompletedRange { start, end });
+            *entry = merge_ranges(std::mem::take(entry));
         }
+        let file_done = covered_bytes(entry);
+        let merged_clone = entry.clone();
+
+        if let Some(fp) = sess.file_progress.get_mut(file_id) {
+            fp.bytes_transferred = file_done;
+        }
+        let total_done: u64 = sess
+            .file_progress
+            .values()
+            .map(|f| f.bytes_transferred)
+            .sum();
+        sess.speed.record(total_done);
+
+        if let Some(fcp) = sess.checkpoint.files.get_mut(file_id) {
+            fcp.bytes_received = file_done;
+            fcp.completed_ranges = merged_clone;
+        }
+        if persist_disk {
+            sess.checkpoint.updated_at_ms = now_ms();
+            let _ = store.save(&sess.checkpoint);
+        }
+        file_done
     }
 
     fn emit_session_progress(
@@ -1127,6 +1326,7 @@ impl TransferServer {
             resumable,
             save_dir: Some(self.save_dir().to_string_lossy().to_string()),
             on_the_fly_folder: sess.offer.kind == TransferKind::Folder,
+            parallel_streams: sess.peak_parallel_streams.max(1),
         };
         let _ = self.progress_tx.send(evt);
     }

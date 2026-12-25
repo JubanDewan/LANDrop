@@ -32,6 +32,7 @@ function buildBrowserPreviewSnapshot(): AppSnapshot {
     | null) ?? "system";
   const savedAlias = localStorage.getItem("landrop_preview_alias") || "Perangkat-Lokal";
   const savedDir = localStorage.getItem("landrop_preview_dir") || "Downloads/LANDrop";
+  const savedStreams = Number(localStorage.getItem("landrop_preview_streams") || "4") || 4;
   const payload = JSON.stringify({
     v: 1,
     ip: "127.0.0.1",
@@ -68,6 +69,7 @@ function buildBrowserPreviewSnapshot(): AppSnapshot {
       save_dir: savedDir,
       default_conflict_policy: "keep_both",
       chunk_size_kb: 256,
+      parallel_streams: savedStreams,
       port: 53317,
     },
     active_transfers: [],
@@ -96,6 +98,7 @@ export async function updateSettings(settings: AppSettings): Promise<AppSnapshot
     localStorage.setItem("landrop_preview_theme", settings.theme_mode);
     localStorage.setItem("landrop_preview_alias", settings.alias);
     localStorage.setItem("landrop_preview_dir", settings.save_dir);
+    localStorage.setItem("landrop_preview_streams", String(settings.parallel_streams));
     return {
       ...buildBrowserPreviewSnapshot(),
       settings,

@@ -1,11 +1,12 @@
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
 use landrop_core::{
-    auto_accept_handler, default_device_alias, default_download_dir, detect_local_ipv4,
-    encode_room_code, parse_manual_target, send_paths, send_text, ApprovalCallback, ConflictPolicy,
-    DeviceInfo, DeviceOs, DiscoveryService, EphemeralTlsIdentity, PeerEndpoint, SendOptions,
-    ServerConfigOptions, TransferPhase, TransferProgressEvent, TransferServer,
-    UserApprovalDecision, DEFAULT_TRANSFER_PORT,
+    auto_accept_handler, clamp_parallel_streams, default_device_alias, default_download_dir,
+    detect_local_ipv4, encode_room_code, parse_manual_target, send_paths, send_text,
+    ApprovalCallback, ConflictPolicy, DeviceInfo, DeviceOs, DiscoveryService,
+    EphemeralTlsIdentity, PeerEndpoint, SendOptions, ServerConfigOptions, TransferPhase,
+    TransferProgressEvent, TransferServer, UserApprovalDecision, DEFAULT_PARALLEL_STREAMS,
+    DEFAULT_SEGMENT_THRESHOLD_BYTES, DEFAULT_TRANSFER_PORT,
 };
 use std::io::{self, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -75,6 +76,9 @@ enum Commands {
         /// Ukuran chunk dalam KB (64..=1024)
         #[arg(long)]
         chunk_kb: Option<usize>,
+        /// Jumlah jalur paralel (1..=16) untuk multi-part file besar & paralel file kecil
+        #[arg(short = 's', long, default_value_t = DEFAULT_PARALLEL_STREAMS)]
+        streams: usize,
         /// Transfer ID untuk melanjutkan sesi yang sempat terputus (resume)
         #[arg(long)]
         transfer_id: Option<String>,
@@ -131,13 +135,19 @@ fn print_progress(evt: &TransferProgressEvent) {
             );
         }
         TransferPhase::Transferring => {
+            let stream_tag = if evt.parallel_streams > 1 {
+                format!(" | {} jalur", evt.parallel_streams)
+            } else {
+                String::new()
+            };
             eprint!(
-                "\r[{:5.1}%] {:.2} MB/s | Sisa {} | {} / {}   ",
+                "\r[{:5.1}%] {:.2} MB/s | Sisa {} | {} / {}{}   ",
                 evt.percent,
                 mb_s,
                 format_eta(evt.eta_seconds),
                 format_bytes(evt.bytes_transferred),
                 format_bytes(evt.total_bytes),
+                stream_tag,
             );
             let _ = io::stderr().flush();
         }
@@ -319,6 +329,7 @@ async fn main() -> Result<()> {
             target,
             paths,
             chunk_kb,
+            streams,
             transfer_id,
             timeout,
         } => {
@@ -352,6 +363,8 @@ async fn main() -> Result<()> {
             let options = SendOptions {
                 transfer_id,
                 chunk_size: chunk_kb.map(|k| k * 1024),
+                parallel_streams: clamp_parallel_streams(streams),
+                segment_threshold_bytes: DEFAULT_SEGMENT_THRESHOLD_BYTES,
                 approval_timeout_secs: timeout,
                 auto_reconnect_attempts: 2,
                 cancel,
@@ -368,9 +381,10 @@ async fn main() -> Result<()> {
             .await?;
 
             println!(
-                "Transfer selesai: {} file ({}), Transfer ID: {}, Kode Verifikasi: {}",
+                "Transfer selesai: {} file ({}, {} jalur paralel), Transfer ID: {}, Kode Verifikasi: {}",
                 report.file_count,
                 format_bytes(report.total_bytes),
+                report.parallel_streams,
                 report.transfer_id,
                 report.verification_code
             );

@@ -89,6 +89,11 @@ export function TransferTray({
                     {tx.on_the_fly_folder && (
                       <span className="badge-inline">Streaming langsung</span>
                     )}
+                    {(tx.parallel_streams ?? 1) > 1 && (
+                      <span className="badge-inline mono-tabular">
+                        {tx.parallel_streams} jalur paralel
+                      </span>
+                    )}
                     {tx.phase === "verifying_sha256" && (
                       <span className="badge-inline">Memverifikasi SHA-256...</span>
                     )}

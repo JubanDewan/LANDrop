@@ -1,11 +1,12 @@
 use landrop_core::{
-    default_config_dir, default_device_alias, default_download_dir, detect_local_ipv4,
-    detect_network_status, encode_room_code, parse_manual_target, probe_peer, render_qr_svg,
-    send_paths, send_text, ApprovalCallback, ConflictPolicy, DeviceInfo, DeviceOs, DiscoveredPeer,
-    DiscoveryService, EphemeralTlsIdentity, HistoryEntry, HistoryStore, IncomingOfferEvent,
-    NetworkStatus, PeerEndpoint, QrConnectionPayload, SendOptions, ServerConfigOptions,
-    TransferDirection, TransferKind, TransferPhase, TransferProgressEvent, TransferServer,
-    UserApprovalDecision, DEFAULT_TRANSFER_PORT,
+    clamp_parallel_streams, default_config_dir, default_device_alias, default_download_dir,
+    detect_local_ipv4, detect_network_status, encode_room_code, parse_manual_target, probe_peer,
+    render_qr_svg, send_paths, send_text, ApprovalCallback, ConflictPolicy, DeviceInfo, DeviceOs,
+    DiscoveredPeer, DiscoveryService, EphemeralTlsIdentity, HistoryEntry, HistoryStore,
+    IncomingOfferEvent, NetworkStatus, PeerEndpoint, QrConnectionPayload, SendOptions,
+    ServerConfigOptions, TransferDirection, TransferKind, TransferPhase, TransferProgressEvent,
+    TransferServer, UserApprovalDecision, DEFAULT_PARALLEL_STREAMS,
+    DEFAULT_SEGMENT_THRESHOLD_BYTES, DEFAULT_TRANSFER_PORT,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -24,6 +25,10 @@ fn now_ms() -> i64 {
         .unwrap_or(0)
 }
 
+fn default_parallel_streams_setting() -> usize {
+    DEFAULT_PARALLEL_STREAMS
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppSettings {
     pub alias: String,
@@ -31,6 +36,8 @@ pub struct AppSettings {
     pub save_dir: String,
     pub default_conflict_policy: ConflictPolicy,
     pub chunk_size_kb: usize,
+    #[serde(default = "default_parallel_streams_setting")]
+    pub parallel_streams: usize,
     pub port: u16,
 }
 
@@ -42,6 +49,7 @@ impl Default for AppSettings {
             save_dir: default_download_dir().to_string_lossy().to_string(),
             default_conflict_policy: ConflictPolicy::KeepBoth,
             chunk_size_kb: 256,
+            parallel_streams: DEFAULT_PARALLEL_STREAMS,
             port: DEFAULT_TRANSFER_PORT,
         }
     }
@@ -176,6 +184,7 @@ fn update_settings(
     let mut clean = settings.clone();
     clean.alias = trimmed_alias.to_string();
     clean.chunk_size_kb = clean.chunk_size_kb.clamp(64, 1024);
+    clean.parallel_streams = clamp_parallel_streams(clean.parallel_streams);
 
     let save_path = PathBuf::from(&clean.save_dir);
     state
@@ -306,7 +315,10 @@ fn spawn_outgoing_transfer(
     }
 
     let sender_info = state.server.local_info();
-    let chunk_size = state.settings.lock().unwrap().chunk_size_kb * 1024;
+    let (chunk_size, parallel_streams) = {
+        let s = state.settings.lock().unwrap();
+        (s.chunk_size_kb * 1024, clamp_parallel_streams(s.parallel_streams))
+    };
     let state_cb = Arc::clone(&state);
     let app_cb = app.clone();
 
@@ -320,6 +332,8 @@ fn spawn_outgoing_transfer(
     let options = SendOptions {
         transfer_id: Some(transfer_id.clone()),
         chunk_size: Some(chunk_size),
+        parallel_streams,
+        segment_threshold_bytes: DEFAULT_SEGMENT_THRESHOLD_BYTES,
         approval_timeout_secs: 30,
         auto_reconnect_attempts: 2,
         cancel,

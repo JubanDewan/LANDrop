@@ -364,6 +364,7 @@ export function App() {
       resumable: true,
       save_dir: null,
       on_the_fly_folder: true,
+      parallel_streams: 4,
     };
     setSnapshot((prev) =>
       prev ? { ...prev, active_transfers: [sampleTx] } : prev
@@ -534,8 +535,9 @@ export function App() {
                   }}
                 >
                   File ditransfer langsung lewat jaringan lokal secara chunked streaming (
-                  <span className="mono-tabular">{snapshot.settings.chunk_size_kb} KB</span>) dan
-                  diverifikasi SHA-256 tanpa internet.
+                  <span className="mono-tabular">{snapshot.settings.chunk_size_kb} KB</span> ·{" "}
+                  <span className="mono-tabular">{snapshot.settings.parallel_streams} jalur</span>)
+                  dan diverifikasi SHA-256 tanpa internet.
                 </p>
 
                 <button

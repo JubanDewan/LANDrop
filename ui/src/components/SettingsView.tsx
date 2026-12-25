@@ -3,6 +3,21 @@ import type { AppSettings, ConflictPolicy, DeviceInfo, ThemeMode } from "../type
 import { isTauriRuntime, pickSaveDirectoryDialog } from "../api";
 import { FolderIcon, ShieldCheckIcon, ThemeIcon } from "./Icons";
 
+const PARALLEL_STREAM_OPTIONS = [1, 2, 4, 6, 8, 10, 12, 16] as const;
+
+function streamHintText(streams: number): string {
+  if (streams <= 1) {
+    return "1 jalur (berurutan): paling ringan untuk perangkat lama atau Wi-Fi sangat lemah.";
+  }
+  if (streams <= 4) {
+    return `${streams} jalur paralel: seimbang untuk Wi-Fi standar (file >= 16 MB dipecah per segmen, file kecil dikirim bersamaan).`;
+  }
+  if (streams <= 10) {
+    return `${streams} jalur paralel: throughput tinggi pada Wi-Fi 5/6 atau jaringan dengan packet loss ringan.`;
+  }
+  return `${streams} jalur paralel: kapasitas penuh untuk LAN Gigabit atau Wi-Fi 6E dengan ratusan file atau file puluhan GB.`;
+}
+
 interface SettingsViewProps {
   settings: AppSettings;
   selfInfo: DeviceInfo;
@@ -187,6 +202,34 @@ export function SettingsView({
             <option value={512}>512 KB (Wi-Fi 5/6 cepat)</option>
             <option value={1024}>1 MB (File puluhan GB di LAN/Wi-Fi 6E)</option>
           </select>
+        </div>
+
+        <div className="field">
+          <span id="setting-streams-label" className="field-label">
+            Jumlah Jalur Paralel (Multi-Stream)
+          </span>
+          <div
+            className="stream-grid"
+            role="radiogroup"
+            aria-labelledby="setting-streams-label"
+          >
+            {PARALLEL_STREAM_OPTIONS.map((count) => {
+              const selected = draft.parallel_streams === count;
+              return (
+                <button
+                  key={count}
+                  type="button"
+                  role="radio"
+                  aria-checked={selected}
+                  className={`stream-option mono-tabular ${selected ? "active" : ""}`}
+                  onClick={() => setDraft({ ...draft, parallel_streams: count })}
+                >
+                  {count}x
+                </button>
+              );
+            })}
+          </div>
+          <span className="field-hint">{streamHintText(draft.parallel_streams)}</span>
         </div>
 
         {feedback && (

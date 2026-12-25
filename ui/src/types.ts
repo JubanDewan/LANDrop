@@ -111,6 +111,7 @@ export interface TransferProgressEvent {
   resumable: boolean;
   save_dir: string | null;
   on_the_fly_folder: boolean;
+  parallel_streams?: number;
 }
 
 export interface ReceivedTextEvent {
@@ -146,6 +147,7 @@ export interface AppSettings {
   save_dir: string;
   default_conflict_policy: ConflictPolicy;
   chunk_size_kb: number;
+  parallel_streams: number;
   port: number;
 }
 

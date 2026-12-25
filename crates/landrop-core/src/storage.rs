@@ -1,5 +1,5 @@
 use crate::error::{LandropError, Result};
-use crate::protocol::{ConflictPolicy, FileItemMeta, HistoryEntry};
+use crate::protocol::{covered_bytes, merge_ranges, CompletedRange, ConflictPolicy, FileItemMeta, HistoryEntry};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
@@ -143,6 +143,8 @@ pub struct ResumeFileCheckpoint {
     pub relative_path: String,
     pub total_size: u64,
     pub bytes_received: u64,
+    #[serde(default)]
+    pub completed_ranges: Vec<CompletedRange>,
     pub completed: bool,
     pub final_sha256: Option<String>,
     pub saved_path: Option<String>,
@@ -184,14 +186,36 @@ impl ResumeStore {
     pub fn load(&self, transfer_id: &str) -> Option<ResumeTransferCheckpoint> {
         let data = std::fs::read(self.meta_path(transfer_id)).ok()?;
         let mut cp: ResumeTransferCheckpoint = serde_json::from_slice(&data).ok()?;
-        // Reconcile recorded bytes_received with actual `.part` file length on disk so abrupt crashes stay exact.
+        // Reconcile recorded bytes_received / completed_ranges with actual `.part` file on disk.
         for (fid, file_cp) in cp.files.iter_mut() {
             if !file_cp.completed {
                 let p = self.part_file_path(transfer_id, fid);
                 if let Ok(meta) = std::fs::metadata(&p) {
-                    file_cp.bytes_received = meta.len().min(file_cp.total_size);
+                    let disk_len = meta.len().min(file_cp.total_size);
+                    if !file_cp.completed_ranges.is_empty() {
+                        let clipped: Vec<CompletedRange> = file_cp
+                            .completed_ranges
+                            .iter()
+                            .filter_map(|r| {
+                                let s = r.start.min(disk_len);
+                                let e = r.end.min(disk_len);
+                                (e > s).then_some(CompletedRange { start: s, end: e })
+                            })
+                            .collect();
+                        file_cp.completed_ranges = merge_ranges(clipped);
+                        file_cp.bytes_received = covered_bytes(&file_cp.completed_ranges);
+                    } else {
+                        file_cp.bytes_received = disk_len;
+                        if disk_len > 0 {
+                            file_cp.completed_ranges = vec![CompletedRange {
+                                start: 0,
+                                end: disk_len,
+                            }];
+                        }
+                    }
                 } else {
                     file_cp.bytes_received = 0;
+                    file_cp.completed_ranges.clear();
                 }
             }
         }
